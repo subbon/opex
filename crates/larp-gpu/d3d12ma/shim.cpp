@@ -238,8 +238,15 @@ extern "C" void larp_d3d12ma_test_heap_free(D3D12MA::VirtualBlock* heap) {
 }
 
 // How many empty heaps each pool keeps instead of giving them back to the driver (the number is
-// `crate::cardmem`'s word); the empty heaps of a pool past `count` go back now. A heap given back
-// the moment it empties had a late read of the title's land in its range.
+// `crate::cardmem`'s word). It gives nothing back: an empty heap past `count` goes in
+// `larp_d3d12ma_release_aged`, once it has been empty for a while. A heap given back the moment it
+// empties had a late read of the title's land in its range.
 extern "C" void larp_d3d12ma_spares(Heaps* heaps, UINT64 count) {
     for (D3D12MA::Pool* pool : heaps->pools) pool->SetSpareBlocks(static_cast<size_t>(count));
+}
+
+// Gives back the empty heaps of every pool past the count of `larp_d3d12ma_spares` that have been
+// empty for `min_age_ms` or more, the oldest first.
+extern "C" void larp_d3d12ma_release_aged(Heaps* heaps, UINT64 min_age_ms) {
+    for (D3D12MA::Pool* pool : heaps->pools) pool->ReleaseAgedSpares(min_age_ms);
 }

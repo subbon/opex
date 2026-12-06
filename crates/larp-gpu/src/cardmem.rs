@@ -180,6 +180,7 @@ fn look() -> (Option<Figures>, u64) {
     let (figures, heaps) = (l.figures, l.heaps);
     drop(l);
     crate::texheap::keep_spares(spare_blocks(figures));
+    crate::texheap::release_aged_spares();
     (figures, heaps)
 }
 
@@ -389,7 +390,11 @@ mod tests {
     const GB: u64 = 1 << 30;
 
     fn figures(budget: u64, used: u64) -> Option<Figures> {
-        Some(Figures { budget, system: budget, used })
+        Some(Figures {
+            budget,
+            system: budget,
+            used,
+        })
     }
 
     #[test]
@@ -414,7 +419,8 @@ mod tests {
 
     #[test]
     fn the_count_drops_when_the_use_rises_and_returns_when_it_falls() {
-        let counts = [8 * GB, 15 * GB + GB / 2, 9 * GB].map(|used| spare_blocks(figures(16 * GB, used)));
+        let counts =
+            [8 * GB, 15 * GB + GB / 2, 9 * GB].map(|used| spare_blocks(figures(16 * GB, used)));
         assert_eq!(counts, [SPARES_ROOM, SPARES_TIGHT, SPARES_ROOM]);
     }
 
@@ -428,6 +434,9 @@ mod tests {
         let f = figures(4 * GB, 3 * GB);
         assert!(3 * GB < f.unwrap().target());
         assert_eq!(spare_blocks(f), SPARES_ROOM);
-        assert_eq!(spare_blocks(figures(4 * GB, 4 * GB - (200 << 20))), SPARES_TIGHT);
+        assert_eq!(
+            spare_blocks(figures(4 * GB, 4 * GB - (200 << 20))),
+            SPARES_TIGHT
+        );
     }
 }
