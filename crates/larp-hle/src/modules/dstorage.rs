@@ -558,12 +558,14 @@ fn depth_now() -> (usize, usize) {
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
+    if std::env::var_os("LARP_THREAD_PRIORITY").is_none_or(|v| v != "0") {
+        // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            );
+        }
     }
     // `LARP_BULK_CORES`: off a hybrid PC's fast cores (`after_warm`: at the first job after the warm).
     larp_gpu::cpus::bulk_thread("dstorage");
