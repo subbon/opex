@@ -1043,6 +1043,28 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
     same
 }
 
+/// Whether the runtime device reported native 16-bit shader operations.
+static HOST_NATIVE_FP16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_host_native_fp16(supported: bool) {
+    HOST_NATIVE_FP16.store(supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_NATIVE_FP16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn native_fp16_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_NATIVE_FP16.get() {
+        return enabled;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    HOST_NATIVE_FP16.load(std::sync::atomic::Ordering::Relaxed)
+        && *ASKED.get_or_init(|| std::env::var("LARP_FP16_FULL").is_ok_and(|v| v == "1"))
+}
+
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -4011,12 +4033,64 @@ impl<'a> Lower<'a> {
         self.f16_bits(f, rtz)
     }
 
+    fn native_half_op(&mut self, op: &str, operands: &[V]) -> V {
+        let c = self.cur;
+        let i16 = self.s.m.int(16);
+        let half = self.s.half();
+        let args: Vec<_> = operands.iter().map(|&bits| {
+            let bits = self.s.m.cast(c, Cast::Trunc, bits, i16);
+            self.s.m.cast(c, Cast::Bitcast, bits, half)
+        }).collect();
+        let result = match op {
+            "add_f16" => self.s.m.bin(c, Bin::Add, args[0], args[1]),
+            "sub_f16" => self.s.m.bin(c, Bin::Sub, args[0], args[1]),
+            "subrev_f16" => self.s.m.bin(c, Bin::Sub, args[1], args[0]),
+            "mul_f16" => self.s.m.bin(c, Bin::Mul, args[0], args[1]),
+            _ => self.s.op(c, "tertiary.f16", Attr::ReadNone, half, 46, &args),
+        };
+        let bits = self.s.m.cast(c, Cast::Bitcast, result, i16);
+        self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32)
+    }
+
+    /// Narrow to FP16 using the host conversion. RTZ keeps signed infinities
+    /// and saturates finite overflow. The device supplies the NaN payload.
+    fn f16_bits_native(&mut self, f: V, rtz: bool) -> V {
+        let c = self.cur;
+        if !rtz {
+            let half = self.s.half();
+            let i16 = self.s.m.int(16);
+            let rounded = self.s.m.cast(c, Cast::FpTrunc, f, half);
+            let bits = self.s.m.cast(c, Cast::Bitcast, rounded, i16);
+            return self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32);
+        }
+
+        let rounded = self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
+        let bits = self.as_int(f);
+        let magnitude_mask = self.s.m.i32(0x7fff_ffff);
+        let magnitude = self.s.m.bin(c, Bin::And, bits, magnitude_mask);
+        let limit = self.s.m.i32(65504.0f32.to_bits());
+        let infinity = self.s.m.i32(f32::INFINITY.to_bits());
+        let overflow = self.s.m.cmp(c, pred::IUGT, magnitude, limit);
+        let finite = self.s.m.cmp(c, pred::IULT, magnitude, infinity);
+        let overflow = self.s.m.bin(c, Bin::And, overflow, finite);
+        let shift = self.s.m.i32(16);
+        let sign = self.s.m.bin(c, Bin::LShr, bits, shift);
+        let sign_mask = self.s.m.i32(0x8000);
+        let sign = self.s.m.bin(c, Bin::And, sign, sign_mask);
+        let half_max = self.s.m.i32(0x7bff);
+        let saturated = self.s.m.bin(c, Bin::Or, sign, half_max);
+        self.s.m.select(c, overflow, saturated, rounded)
+    }
+
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
     /// the bits: the host's own conversion rounds as it likes (D3D lets `f32tof16` round
     /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if native_fp16_enabled() {
+            return self.f16_bits_native(f, rtz);
+        }
         if super::f16native::f16_native_live() {
             return self.f16_short(f, rtz);
         }
@@ -10593,6 +10667,32 @@ impl<'a> Lower<'a> {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
         }
+        if native_fp16_enabled()
+            && self.mode16 == Some(0)
+            && v.omod == 0 && !v.clamp && v.abs == 0 && v.neg == 0
+        {
+            let op = name.strip_prefix("v_").unwrap_or(name);
+            if matches!(op, "add_f16" | "sub_f16" | "subrev_f16" | "mul_f16")
+                || matches!(op, "fma_f16" | "fmac_f16")
+            {
+                let mut args = vec![self.half_src(inst, 0)?, self.half_src(inst, 1)?];
+                if op == "fmac_f16" {
+                    let Some(Operand::Vector { reg, .. }) = v.dst else {
+                        return Err("an accumulator");
+                    };
+                    let mut acc = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
+                    if v.opsel >> 3 & 1 != 0 {
+                        let k16 = self.s.m.i32(16);
+                        acc = self.s.m.bin(c, Bin::LShr, acc, k16);
+                    }
+                    args.push(acc);
+                } else if op == "fma_f16" {
+                    args.push(self.half_src(inst, 2)?);
+                }
+                let result = self.native_half_op(op, &args);
+                return self.write_half(inst, result, guard);
+            }
+        }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
@@ -10886,11 +10986,14 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let f32t = self.s.t.f32;
         let mut halves = Vec::new();
+        let native = native_fp16_enabled() && self.mode16 == Some(0) && !v.clamp
+            && v.neg == 0 && v.neg_hi == 0
+            && matches!(op, "add_f16" | "mul_f16" | "fma_f16");
         for high in [false, true] {
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = self.packed_src(inst, k, high, float)?;
-                if float {
+                if float && !native {
                     let mut f = self
                         .s
                         .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
@@ -10904,7 +11007,9 @@ impl<'a> Lower<'a> {
                     xs.push(h);
                 }
             }
-            let r = if float {
+            let r = if native {
+                self.native_half_op(op, &xs)
+            } else if float {
                 let mut f = match op {
                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
