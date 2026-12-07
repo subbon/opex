@@ -127,6 +127,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{native_fp16_enabled, set_host_native_fp16};
+pub use lower::{host_float_bits, set_host_nvidia};
 pub use lower::{host_uses_wave32, pin_droppable, set_host_max_wave, set_host_min_wave};
 pub use rect::rect_list_gs;
 pub use interphigh::{InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary};

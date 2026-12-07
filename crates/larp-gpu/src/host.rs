@@ -2063,6 +2063,17 @@ fn create() -> windows::core::Result<Host> {
                     .map(|identity| WindowsIdentity { sdk, ..identity }),
             );
         }
+        let nvidia = adapter
+            .as_ref()
+            .and_then(|a| a.GetDesc1().ok())
+            .is_some_and(|d| d.VendorId == 0x10de);
+        larp_shader::emit::set_host_nvidia(nvidia);
+        if nvidia && larp_shader::emit::host_float_bits() != 0 {
+            tracing::info!(
+                bits = larp_shader::emit::host_float_bits(),
+                "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
+            );
+        }
         let mut options4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
         let native_fp16 = device.CheckFeatureSupport(
             D3D12_FEATURE_D3D12_OPTIONS4,
