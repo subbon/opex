@@ -189,3 +189,78 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
     }
     Some([count, pooled, all])
 }
+
+#[cfg(test)]
+mod search_tests {
+    //! The allocator's search of one heap (`BlockMetadata_TLSF::
+    //! CreateAllocationRequest`), on virtual blocks: no device.
+    use std::ffi::c_void;
+    use std::time::{Duration, Instant};
+
+    unsafe extern "C" {
+        fn larp_d3d12ma_test_heap(pieces: u32, piece: u64) -> *mut c_void;
+        fn larp_d3d12ma_test_ask(heap: *mut c_void, bytes: u64, align: u64, rounds: u32) -> u32;
+        fn larp_d3d12ma_test_heap_free(heap: *mut c_void);
+    }
+
+    const PIECE: u64 = 64 << 10;
+
+    /// A heap of `pieces` 64 KiB pieces with every other one free.
+    struct Fragmented(*mut c_void);
+
+    impl Fragmented {
+        fn new(pieces: u32) -> Self {
+            // SAFETY: a plain function of the shim's; no device is used.
+            let heap = unsafe { larp_d3d12ma_test_heap(pieces, PIECE) };
+            assert!(!heap.is_null());
+            Self(heap)
+        }
+
+        /// How many of `rounds` requests for `bytes` the heap refuses.
+        fn refused(&self, bytes: u64, rounds: u32) -> u32 {
+            // SAFETY: the heap is live until drop.
+            unsafe { larp_d3d12ma_test_ask(self.0, bytes, PIECE, rounds) }
+        }
+
+        /// What one refusal of two pieces' bytes takes: the least of
+        /// several timed runs.
+        fn refusal(&self, rounds: u32) -> Duration {
+            let run = || {
+                let from = Instant::now();
+                assert_eq!(self.refused(2 * PIECE, rounds), rounds);
+                from.elapsed() / rounds
+            };
+            (0..7).map(|_| run()).min().unwrap()
+        }
+    }
+
+    impl Drop for Fragmented {
+        fn drop(&mut self) {
+            // SAFETY: made by `new`, freed once.
+            unsafe { larp_d3d12ma_test_heap_free(self.0) }
+        }
+    }
+
+    #[test]
+    fn a_fragmented_heap_places_what_fits_and_refuses_what_does_not() {
+        let heap = Fragmented::new(1024);
+        assert_eq!(heap.refused(PIECE / 4, 64), 0);
+        assert_eq!(heap.refused(PIECE, 64), 0);
+        assert_eq!(heap.refused(PIECE + 1, 64), 64);
+        assert_eq!(heap.refused(2 * PIECE, 64), 64);
+        assert_eq!(heap.refused(PIECE, 64), 0, "a refusal leaves the heap as it was");
+    }
+
+    /// The search gives the same answers as the released file's, so
+    /// only its cost can be told apart: it must not walk every free
+    /// piece of a heap to refuse. The assertion is on the ratio of two
+    /// times measured here, each the least of seven runs: about 1 now,
+    /// about 300 with the released file (113 us against 0.36 us).
+    #[test]
+    fn a_refusal_does_not_walk_the_free_pieces() {
+        let (few, many) = (Fragmented::new(16), Fragmented::new(64 << 10));
+        let (few, many) = (few.refusal(20_000), many.refusal(200));
+        println!("a refusal by a heap of 8 free pieces {few:?}, of 32,768 free pieces {many:?}");
+        assert!(many < few * 32, "8 free pieces {few:?}, 32,768 free pieces {many:?}");
+    }
+}

@@ -1,5 +1,6 @@
 // The layer's use of D3D12 Memory Allocator (D3D12MemAlloc.h, D3D12MemAlloc.cpp: AMD's, v3.3.0, as
-// released; LICENSE.txt, NOTICES.txt), as C functions for `larp_gpu::texheap`.
+// released but for one change, marked `larp:`, in `BlockMetadata_TLSF::CreateAllocationRequest`;
+// LICENSE.txt, NOTICES.txt), as C functions for `larp_gpu::texheap`.
 //
 // A texture is placed in a piece of a heap of one of three pools of the allocator's: by what the heap
 // may hold (textures that are targets, and those that are not: as the lowest heap tier wants them),
@@ -22,6 +23,7 @@
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
 // the texture, whoever held it last.
 #include "D3D12MemAlloc.h"
+#include <vector>
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
@@ -192,4 +194,42 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
     }
+}
+
+// For the tests of `larp_gpu::texheap`, with no device: a virtual block (the allocator's same
+// metadata as a heap's) cut into `pieces` pieces of `piece` bytes of which every other one is given
+// back. Half of it is free, and no free range is larger than one piece: a heap as a long session
+// leaves it.
+extern "C" D3D12MA::VirtualBlock* larp_d3d12ma_test_heap(UINT32 pieces, UINT64 piece) {
+    D3D12MA::VIRTUAL_BLOCK_DESC desc = {};
+    desc.Size = pieces * piece;
+    D3D12MA::VirtualBlock* heap = nullptr;
+    if (FAILED(D3D12MA::CreateVirtualBlock(&desc, &heap))) return nullptr;
+    D3D12MA::VIRTUAL_ALLOCATION_DESC one = {};
+    one.Size = piece;
+    one.Alignment = piece;
+    std::vector<D3D12MA::VirtualAllocation> taken(pieces);
+    for (UINT32 i = 0; i < pieces; ++i) heap->Allocate(&one, &taken[i], nullptr);
+    for (UINT32 i = 0; i < pieces; i += 2) heap->FreeAllocation(taken[i]);
+    return heap;
+}
+
+// Asks the test's heap `rounds` times for `bytes` on `align` and gives each piece back; how many
+// of the requests it refused.
+extern "C" UINT32 larp_d3d12ma_test_ask(D3D12MA::VirtualBlock* heap, UINT64 bytes, UINT64 align, UINT32 rounds) {
+    D3D12MA::VIRTUAL_ALLOCATION_DESC one = {};
+    one.Size = bytes;
+    one.Alignment = align;
+    UINT32 refused = 0;
+    for (UINT32 i = 0; i < rounds; ++i) {
+        D3D12MA::VirtualAllocation taken = {};
+        if (FAILED(heap->Allocate(&one, &taken, nullptr))) ++refused;
+        else heap->FreeAllocation(taken);
+    }
+    return refused;
+}
+
+extern "C" void larp_d3d12ma_test_heap_free(D3D12MA::VirtualBlock* heap) {
+    heap->Clear();
+    heap->Release();
 }
