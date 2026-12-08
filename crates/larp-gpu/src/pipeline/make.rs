@@ -185,12 +185,19 @@ impl Pending {
         // held; released there, each was made again at its first draw, and
         // drawn whole with its base pipeline until then ([`ready`]), which
         // shows (dithered clouds flickering).
-        let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        let keep_quad = !compute
+            && keeps_quad_variant(
+                self.base.is_some(),
+                DRAWN_MEMORY_PRESSURE_LOW.load(Ordering::Relaxed),
+            );
         // One the title created during its world's load (`LARP_KEEP_WORLD_LOAD`)
         // is made and kept too, as if a draw had asked for it, under the same
-        // commit guard as the drawn ones and the quad mask variants.
+        // host-memory pressure guard as the drawn ones and quad mask variants.
         let world = !compute
-            && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+            && kept_under_memory_guard(
+                self.world.load(Ordering::Relaxed),
+                DRAWN_MEMORY_PRESSURE_LOW.load(Ordering::Relaxed),
+            );
         let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
@@ -254,8 +261,11 @@ impl Pending {
             }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            if (keep_drawn || keep_quad || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
-                refresh_drawn_commit_guard();
+            if (keep_drawn || keep_quad || world)
+                && made.is_some()
+                && (prev + 1).is_multiple_of(DRAWN_MEMORY_PRESSURE_CHECK_STRIDE)
+            {
+                refresh_drawn_memory_pressure_guard();
             }
             let _ = self.made.set(made);
         } else {
@@ -417,11 +427,11 @@ const LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
 /// Stop retaining additional previously-drawn graphics pipelines once Windows
 /// commit headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM.
 const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
-const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
+const DRAWN_MEMORY_PRESSURE_CHECK_STRIDE: u64 = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
-static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
-static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
+static DRAWN_MEMORY_PRESSURE_LOW: AtomicBool = AtomicBool::new(false);
+static DRAWN_MEMORY_PRESSURE_WARNED: AtomicBool = AtomicBool::new(false);
 
 fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
     !value.is_some_and(|v| {
@@ -443,23 +453,42 @@ fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
     headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
 }
 
-fn refresh_drawn_commit_guard() {
-    if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+/// Treat less than one eighth of physical RAM available as host-memory
+/// pressure even when a large pagefile leaves ample system commit headroom.
+fn drawn_physical_headroom_low(available_bytes: u64, total_bytes: u64) -> bool {
+    total_bytes != 0 && u128::from(available_bytes) * 8 < u128::from(total_bytes)
+}
+
+fn drawn_memory_pressure_low(commit: &SystemCommit) -> bool {
+    drawn_commit_headroom_low(commit.headroom())
+        || drawn_physical_headroom_low(commit.physical_available, commit.physical_total)
+}
+
+fn refresh_drawn_memory_pressure_guard() {
+    if DRAWN_MEMORY_PRESSURE_LOW.load(Ordering::Relaxed) {
         return;
     }
-    if let Some(commit) = SystemCommit::sample()
-        && drawn_commit_headroom_low(commit.headroom())
-    {
-        DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
-        if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                used_mib = commit.used >> 20,
-                limit_mib = commit.limit >> 20,
-                headroom_mib = commit.headroom() >> 20,
-                floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
-                "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
-            );
-        }
+    if let Some(commit) = SystemCommit::sample() {
+        refresh_drawn_memory_pressure_guard_with(&commit);
+    }
+}
+
+fn refresh_drawn_memory_pressure_guard_with(commit: &SystemCommit) {
+    if DRAWN_MEMORY_PRESSURE_LOW.load(Ordering::Relaxed) || !drawn_memory_pressure_low(commit) {
+        return;
+    }
+    DRAWN_MEMORY_PRESSURE_LOW.store(true, Ordering::Relaxed);
+    if !DRAWN_MEMORY_PRESSURE_WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            used_mib = commit.used >> 20,
+            limit_mib = commit.limit >> 20,
+            headroom_mib = commit.headroom() >> 20,
+            physical_available_mib = commit.physical_available >> 20,
+            physical_total_mib = commit.physical_total >> 20,
+            commit_floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
+            physical_floor_percent = 12.5,
+            "pipelines: host memory headroom is low; pausing drawn-pipeline and quad mask variant retention to avoid paging or OOM"
+        );
     }
 }
 
@@ -467,7 +496,7 @@ fn drawn_before(key: &str) -> bool {
     static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     DRAWN
         .get_or_init(|| {
-            refresh_drawn_commit_guard();
+            refresh_drawn_memory_pressure_guard();
             let drawn = super::created::drawn();
             tracing::info!(
                 count = drawn.len(),
@@ -522,24 +551,23 @@ fn forget_described() {
 }
 
 /// Whether a quad mask variant is kept resident once made: yes, unless the
-/// Windows commit headroom fell below the drawn-pipeline floor
-/// ([`refresh_drawn_commit_guard`]), which pauses this retention as it does
-/// the drawn pipelines'.
-fn keeps_quad_variant(is_quad_variant: bool, commit_low: bool) -> bool {
-    kept_under_commit_guard(is_quad_variant, commit_low)
+/// host-memory pressure guard ([`refresh_drawn_memory_pressure_guard`]) pauses
+/// retention as it does for the drawn pipelines.
+fn keeps_quad_variant(is_quad_variant: bool, memory_pressure_low: bool) -> bool {
+    kept_under_memory_guard(is_quad_variant, memory_pressure_low)
 }
 
-/// Whether a pipeline `wanted` resident is kept: not while the Windows
-/// commit headroom is below the drawn-pipeline floor
-/// ([`refresh_drawn_commit_guard`]). The one guard of the quad mask variants
+/// Whether a pipeline `wanted` resident is kept: not while host-memory
+/// pressure is low ([`refresh_drawn_memory_pressure_guard`]). The same guard
+/// applies to quad mask variants
 /// ([`keeps_quad_variant`]) and of the world's load (`LARP_KEEP_WORLD_LOAD`,
 /// [`world_load_may_mark`]).
-fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
-    wanted && !commit_low
+fn kept_under_memory_guard(wanted: bool, memory_pressure_low: bool) -> bool {
+    wanted && !memory_pressure_low
 }
 
 fn keep_drawn_pipeline(key: &str) -> bool {
-    keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
+    keep_drawn_pipelines_enabled() && !DRAWN_MEMORY_PRESSURE_LOW.load(Ordering::Relaxed) && drawn_before(key)
 }
 
 /// Sets the startup policy before any host pipelines are created.
@@ -563,6 +591,8 @@ fn keep_graphics_pipelines() -> bool {
 struct SystemCommit {
     used: u64,
     limit: u64,
+    physical_available: u64,
+    physical_total: u64,
 }
 
 impl SystemCommit {
@@ -580,6 +610,9 @@ impl SystemCommit {
         Some(Self {
             used: (info.CommitTotal as u64).saturating_mul(info.PageSize as u64),
             limit: (info.CommitLimit as u64).saturating_mul(info.PageSize as u64),
+            physical_available: (info.PhysicalAvailable as u64)
+                .saturating_mul(info.PageSize as u64),
+            physical_total: (info.PhysicalTotal as u64).saturating_mul(info.PageSize as u64),
         })
     }
 
@@ -1373,7 +1406,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
     // set, the world's load) has its quad mask variant queued with it, so
     // that the hold and the load make both, and keep it (`keeps_quad_variant`,
-    // under the commit guard). Without it, on a start with no list of
+    // under the host-memory pressure guard). Without it, on a start with no list of
     // variants (a new install) each variant's first draw finds none: drawn
     // whole with its base pipeline until the workers have made it
     // (`BudgetedWait::SkipQuadVariant`, the dithered fade-in flickering), or
@@ -1414,18 +1447,19 @@ fn world_load_admits(p: &Pending) -> bool {
         return true;
     }
     let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
-    if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
-        refresh_drawn_commit_guard();
+    if marked.is_multiple_of(DRAWN_MEMORY_PRESSURE_CHECK_STRIDE) {
+        refresh_drawn_memory_pressure_guard();
     }
-    if !world_load_may_mark(marked, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
+    if !world_load_may_mark(marked, DRAWN_MEMORY_PRESSURE_LOW.load(Ordering::Relaxed)) {
         return false;
     }
     WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed) < WORLD_LOAD_MAX
 }
 
-/// [`world_load_admits`] for `marked` creations so far and the commit guard.
-fn world_load_may_mark(marked: u64, commit_low: bool) -> bool {
-    kept_under_commit_guard(marked < WORLD_LOAD_MAX, commit_low)
+/// [`world_load_admits`] for `marked` creations so far and the host-memory
+/// pressure guard.
+fn world_load_may_mark(marked: u64, memory_pressure_low: bool) -> bool {
+    kept_under_memory_guard(marked < WORLD_LOAD_MAX, memory_pressure_low)
 }
 
 /// Whether `LARP_KEEP_WORLD_LOAD` keeps the pipelines made for the world's
@@ -1558,7 +1592,7 @@ fn listed() {
 /// previously used variants because guessing caused real creations on warm
 /// starts. Since v1.2.1 every quad mask variant made is kept resident while
 /// the commit headroom holds (`keeps_quad_variant`), so the guessed ones cost
-/// memory too; the drawn-pipeline commit guard pauses that.
+/// memory too; the drawn-pipeline host-memory pressure guard pauses that.
 fn quad_prewarm() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -1686,8 +1720,8 @@ fn progress() {
                         }
                         commit_warning_active = low;
                     }
-                    if keep_drawn_pipelines_enabled() && drawn_commit_headroom_low(commit.headroom()) {
-                        refresh_drawn_commit_guard();
+                    if keep_drawn_pipelines_enabled() && drawn_memory_pressure_low(&commit) {
+                        refresh_drawn_memory_pressure_guard_with(&commit);
                     }
                 }
             }
@@ -2614,7 +2648,12 @@ mod tests {
 
     #[test]
     fn commit_headroom_saturates_at_zero() {
-        let commit = SystemCommit { used: 60 << 30, limit: 64 << 30 };
+        let commit = SystemCommit {
+            used: 60 << 30,
+            limit: 64 << 30,
+            physical_available: 8 << 30,
+            physical_total: 32 << 30,
+        };
         assert_eq!(commit.headroom(), 4 << 30);
         let over_limit = SystemCommit { used: 65 << 30, ..commit };
         assert_eq!(over_limit.headroom(), 0);
@@ -2839,7 +2878,44 @@ mod tests {
     }
 
     #[test]
-    fn drawn_pipeline_residency_defaults_on_with_opt_out_and_commit_guard() {
+    fn drawn_pipeline_retention_stops_on_commit_or_physical_memory_pressure() {
+        const GIB: u64 = 1 << 30;
+        let commit_headroom_ok = SystemCommit {
+            used: 24 * GIB,
+            limit: 64 * GIB,
+            physical_available: 1 * GIB,
+            physical_total: 16 * GIB,
+        };
+        // The old commit-only gate would retain pipelines with 40 GiB of
+        // commit headroom; low physical RAM must now stop further retention.
+        assert!(!drawn_commit_headroom_low(commit_headroom_ok.headroom()));
+        assert!(drawn_physical_headroom_low(
+            commit_headroom_ok.physical_available,
+            commit_headroom_ok.physical_total
+        ));
+        assert!(drawn_memory_pressure_low(&commit_headroom_ok));
+
+        let healthy = SystemCommit {
+            used: 24 * GIB,
+            limit: 64 * GIB,
+            physical_available: 4 * GIB,
+            physical_total: 32 * GIB,
+        };
+        assert!(!drawn_memory_pressure_low(&healthy));
+        assert!(!drawn_physical_headroom_low(2 * GIB, 16 * GIB));
+        assert!(!drawn_physical_headroom_low(0, 0));
+
+        let memory_pressure_low = SystemCommit {
+            used: 61 * GIB,
+            limit: 64 * GIB,
+            physical_available: 8 * GIB,
+            physical_total: 32 * GIB,
+        };
+        assert!(drawn_memory_pressure_low(&memory_pressure_low));
+    }
+
+    #[test]
+    fn drawn_pipeline_residency_defaults_on_with_opt_out_and_memory_guard() {
         assert!(parse_keep_drawn_pipelines(None));
         assert!(parse_keep_drawn_pipelines(Some("")));
         assert!(parse_keep_drawn_pipelines(Some("1")));
@@ -2880,9 +2956,9 @@ mod tests {
     }
 
     #[test]
-    fn quad_mask_variants_stay_resident_only_while_commit_headroom_holds() {
+    fn quad_mask_variants_stay_resident_only_while_memory_headroom_holds() {
         assert!(keeps_quad_variant(true, false));
-        // Low Windows commit headroom pauses their retention, as the drawn pipelines'.
+        // Low host-memory headroom pauses their retention, as for drawn pipelines.
         assert!(!keeps_quad_variant(true, true));
         assert!(!keeps_quad_variant(false, false));
         assert!(!keeps_quad_variant(false, true));
@@ -3362,18 +3438,18 @@ mod tests {
 
     /// One kept resident (the world's load, `LARP_KEEP_WORLD_LOAD`, or any
     /// other reason) is not made only for its blob, so the manifest never
-    /// passes it over unless the commit guard clears retention.
+    /// passes it over unless the host-memory pressure guard clears retention.
     #[test]
     fn a_kept_pipeline_is_never_passed_over_by_the_manifest() {
         use super::super::manifest::{Mode, Warm, warm_decision};
         let p = pending("pixel", "world load");
         p.world.store(true, Ordering::Relaxed);
-        let kept = kept_under_commit_guard(p.world.load(Ordering::Relaxed), false);
+        let kept = kept_under_memory_guard(p.world.load(Ordering::Relaxed), false);
         assert!(!p.needs_blob_only(kept));
         for mode in [Mode::Off, Mode::On, Mode::Verify] {
             assert_eq!(warm_decision(mode, p.needs_blob_only(kept), true, true), Warm::Normal, "{mode:?}");
         }
-        let under_pressure = kept_under_commit_guard(p.world.load(Ordering::Relaxed), true);
+        let under_pressure = kept_under_memory_guard(p.world.load(Ordering::Relaxed), true);
         assert!(p.needs_blob_only(under_pressure));
         assert_eq!(warm_decision(Mode::On, p.needs_blob_only(under_pressure), true, true), Warm::Skip);
     }
