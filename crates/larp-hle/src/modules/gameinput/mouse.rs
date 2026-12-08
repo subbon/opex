@@ -7,6 +7,8 @@
 //! - Natural PC action-game keybinds + customizable `controls.ini` beside `larp`
 //! - Auto cursor capture on window click (when in `mnk` mode or no controller used),
 //!   auto release on focus loss, `F10` menu open, or `Alt+Tab`
+//! - Hide the Windows cursor over the game even before the first capture click;
+//!   refresh it on focus return without hiding menu, map or F6's free pointer
 //! - In gamepad-only mode, hide the OS cursor only over the client area while
 //!   the game window is foreground; keep title-bar and resize cursors visible
 //! - While captured, the OS cursor is centre-locked (`ClipCursor` 1×1) so relative
@@ -144,6 +146,8 @@ static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as 
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
+/// F6 deliberately exposes the pointer until the player captures it again.
+static CURSOR_MANUALLY_RELEASED: AtomicBool = AtomicBool::new(false);
 /// Capture handoff across the F10 settings menu open/close lifecycle (matching
 /// `MAP_RELEASED`): 0 = idle, 1 = F10 released capture before the 8 ms poll
 /// thread opened the menu, 2 = menu observed open (re-capture once it closes).
@@ -2579,6 +2583,55 @@ fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool
 }
 
 #[cfg(windows)]
+fn should_hide_play_cursor(
+    message: u32,
+    lparam: isize,
+    foreground: bool,
+    menu_open: bool,
+    map_released: bool,
+    manually_released: bool,
+) -> bool {
+    should_hide_pad_cursor(message, lparam, foreground)
+        && !menu_open
+        && !map_released
+        && !manually_released
+}
+
+/// Focus can restore Windows' busy cursor without another WM_SETCURSOR.
+#[cfg(windows)]
+pub fn refresh_play_cursor(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+    if hwnd.is_null() || unsafe { wm::GetForegroundWindow() != hwnd } {
+        return;
+    }
+    let mut point = POINT { x: 0, y: 0 };
+    let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    if unsafe { wm::GetCursorPos(&mut point) } == 0
+        || unsafe { ScreenToClient(hwnd, &mut point) } == 0
+        || unsafe { wm::GetClientRect(hwnd, &mut client) } == 0
+        || point.x < client.left
+        || point.x >= client.right
+        || point.y < client.top
+        || point.y >= client.bottom
+    {
+        return;
+    }
+    let hide = if mnk_enabled() {
+        !crate::settings::is_open()
+            && !(crate::mapmouse::is_map_active() && !crate::mapmouse::wheel_only())
+            && !CURSOR_MANUALLY_RELEASED.load(Ordering::Relaxed)
+    } else {
+        true
+    };
+    if hide {
+        unsafe { wm::SetCursor(std::ptr::null_mut()) };
+    }
+}
+
+#[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
     message: u32,
@@ -2632,6 +2685,17 @@ pub fn handle_window_message(
         crate::mapmouse::is_map_active()
     };
     let menu_open = crate::settings::is_open();
+    if should_hide_play_cursor(
+        message,
+        lparam,
+        !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd },
+        menu_open,
+        on_map && !crate::mapmouse::wheel_only(),
+        CURSOR_MANUALLY_RELEASED.load(Ordering::Relaxed),
+    ) {
+        unsafe { wm::SetCursor(std::ptr::null_mut()) };
+        return true;
+    }
     if menu_open {
         if owns_capture(target) {
             set_capture(hwnd, false);
@@ -2677,6 +2741,7 @@ pub fn handle_window_message(
             if owns_capture(target) {
                 os_clip_center(hwnd);
             }
+            refresh_play_cursor(hwnd);
             false
         }
         wm::WM_KILLFOCUS => {
@@ -2703,6 +2768,7 @@ pub fn handle_window_message(
                 if owns_capture(target) {
                     os_clip_center(hwnd);
                 }
+                refresh_play_cursor(hwnd);
             }
             false
         }
@@ -2727,6 +2793,7 @@ pub fn handle_window_message(
             }
             if !owns_capture(target) {
                 if super::maps_keys() && set_capture(hwnd, true) {
+                    CURSOR_MANUALLY_RELEASED.store(false, Ordering::Relaxed);
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     return true;
                 }
@@ -2844,10 +2911,12 @@ pub fn handle_window_message(
                         if owns_capture(target) {
                             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                             set_capture(hwnd, false);
+                            CURSOR_MANUALLY_RELEASED.store(true, Ordering::Relaxed);
                             return true;
                         }
                     } else if set_capture(hwnd, true) {
                         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                        CURSOR_MANUALLY_RELEASED.store(false, Ordering::Relaxed);
                         return true;
                     }
                 } else if wparam == 0x77 /* VK_F8 */
@@ -3477,6 +3546,19 @@ mod tests {
         assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTLEFT as isize, true));
         assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, false));
         assert!(!should_hide_pad_cursor(wm::WM_MOUSEMOVE, wm::HTCLIENT as isize, true));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn gameplay_cursor_respects_menu_map_and_manual_release() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let client = wm::HTCLIENT as isize;
+        assert!(should_hide_play_cursor(wm::WM_SETCURSOR, client, true, false, false, false));
+        for (menu, map, manual) in [(true, false, false), (false, true, false), (false, false, true)] {
+            assert!(!should_hide_play_cursor(wm::WM_SETCURSOR, client, true, menu, map, manual));
+        }
+        assert!(!should_hide_play_cursor(wm::WM_SETCURSOR, wm::HTCAPTION as isize, true, false, false, false));
+        assert!(!should_hide_play_cursor(wm::WM_SETCURSOR, client, false, false, false, false));
     }
 
     fn ks(vk: u8) -> KeyState {
@@ -4492,6 +4574,7 @@ mod tests {
         mnk_live_enabled: bool,
         rebind_capturing: bool,
         map_released: bool,
+        cursor_manually_released: bool,
         menu_open: bool,
         menu_capture: u8,
         mouse_buttons: u32,
@@ -4520,6 +4603,7 @@ mod tests {
                 mnk_live_enabled: MNK_LIVE_ENABLED.load(Ordering::Relaxed),
                 rebind_capturing: REBIND_CAPTURING.load(Ordering::Relaxed),
                 map_released: MAP_RELEASED.load(Ordering::Relaxed),
+                cursor_manually_released: CURSOR_MANUALLY_RELEASED.load(Ordering::Relaxed),
                 menu_open: crate::settings::is_open(),
                 menu_capture: MENU_CAPTURE.load(Ordering::Relaxed),
                 mouse_buttons: MOUSE_BUTTONS.load(Ordering::Relaxed),
@@ -4531,6 +4615,7 @@ mod tests {
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
             REBIND_CAPTURING.store(false, Ordering::Relaxed);
             MAP_RELEASED.store(false, Ordering::Relaxed);
+            CURSOR_MANUALLY_RELEASED.store(false, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(false);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             CAPTURED.store(false, Ordering::Relaxed);
@@ -4559,6 +4644,7 @@ mod tests {
             MNK_LIVE_ENABLED.store(self.mnk_live_enabled, Ordering::Relaxed);
             REBIND_CAPTURING.store(self.rebind_capturing, Ordering::Relaxed);
             MAP_RELEASED.store(self.map_released, Ordering::Relaxed);
+            CURSOR_MANUALLY_RELEASED.store(self.cursor_manually_released, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(self.menu_open);
             MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
             MOUSE_BUTTONS.store(self.mouse_buttons, Ordering::Relaxed);

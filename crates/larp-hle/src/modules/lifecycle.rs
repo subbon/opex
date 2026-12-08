@@ -285,6 +285,8 @@ fn hook(hwnd: HWND) {
     }
     super::theme::apply(hwnd);
     detach_ime(hwnd);
+    #[cfg(windows)]
+    super::gameinput::mouse::refresh_play_cursor(hwnd);
 }
 
 /// Detaches the Windows IME from `hwnd` so CJK input methods (MS Pinyin,
@@ -343,7 +345,9 @@ extern "system" fn window_proc(
         return 0;
     }
     if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
-        return 0;
+        // WM_SETCURSOR requires TRUE after setting the cursor; zero lets the
+        // parent/default procedure restore the Windows class cursor.
+        return if message == wm::WM_SETCURSOR { 1 } else { 0 };
     }
     let title = {
         let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
