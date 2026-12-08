@@ -660,6 +660,8 @@ impl Layout {
         }
         // Thick layouts store each depth slab's whole chain together
         // (addrlib: `sliceSize * blockSlices` per slab, #3845).
+        // `Mip::offset` is addrlib's `macroBlockOffset`; the mip-major
+        // `ADDR2_MIP_INFO::offset` is not used for addressing.
         let slice_size = slice_size * u64::from(block[2]);
         let slices = slices / block[2];
         Layout {
