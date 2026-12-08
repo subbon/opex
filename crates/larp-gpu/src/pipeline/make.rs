@@ -1629,7 +1629,7 @@ static HOLD: AtomicBool = AtomicBool::new(false);
 /// later (the second batch of a first run, with no list; tens in play)
 /// are made beside the title.
 pub fn holding_input() -> bool {
-    HOLD.load(Ordering::Relaxed)
+    HOLD.load(Ordering::Acquire)
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
@@ -1663,7 +1663,7 @@ pub fn wait_until_all_made() {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
-    publish_phase_done(&QUEUE, &AVAILABLE, &PHASES_DONE);
+    publish_phase_flag(&QUEUE, &AVAILABLE, &PHASES_DONE, true);
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -1736,7 +1736,7 @@ fn progress() {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     note_hold_ended();
-                    HOLD.store(false, Ordering::Relaxed);
+                    publish_phase_flag(&QUEUE, &AVAILABLE, &HOLD, false);
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
                     // thread since the start, as in the "host pipelines: all
@@ -1791,7 +1791,7 @@ fn progress() {
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
         note_hold_ended();
-        HOLD.store(false, Ordering::Relaxed);
+        publish_phase_flag(&QUEUE, &AVAILABLE, &HOLD, false);
     }
 }
 
@@ -2013,12 +2013,13 @@ fn wait_or_retire<Q, T>(
     }
 }
 
-/// Publishes `flag = true` while holding `queue` and wakes every worker
-/// sleeping on `available` so no waiter can miss the transition before
-/// entering `available.wait`.
-fn publish_phase_done<Q>(queue: &Mutex<Q>, available: &Condvar, flag: &AtomicBool) {
+/// Publishes `flag = value` while holding `queue` and wakes every worker
+/// sleeping on `available` so no waiter can miss the phase transition before
+/// entering `available.wait` (and no retiring worker can swallow a later
+/// `notify_one()`).
+fn publish_phase_flag<Q>(queue: &Mutex<Q>, available: &Condvar, flag: &AtomicBool, value: bool) {
     let _q = queue.lock().unwrap_or_else(|e| e.into_inner());
-    flag.store(true, Ordering::Release);
+    flag.store(value, Ordering::Release);
     available.notify_all();
 }
 
@@ -2963,7 +2964,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
 
         // Publish phase transition with NO subsequent work queued.
-        publish_phase_done(&queue, &available, &phases_done);
+        publish_phase_flag(&queue, &available, &phases_done, true);
 
         // Excess workers 2..6 must wake and retire promptly without any work arriving.
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -2977,13 +2978,92 @@ mod tests {
         }
 
         // Cleanly stop the 2 remaining eligible workers (0, 1) and join all threads.
-        publish_phase_done(&queue, &available, &stop_all);
+        publish_phase_flag(&queue, &available, &stop_all, true);
         for h in handles {
             h.join().unwrap();
         }
         let mut r = retired.lock().unwrap().clone();
         r.sort_unstable();
         assert_eq!(r, vec![2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn hold_release_retires_hold_only_workers_so_notify_one_never_strands_work() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Barrier, Condvar, Mutex};
+
+        let queue = Arc::new(Mutex::new(VecDeque::<u32>::new()));
+        let available = Arc::new(Condvar::new());
+        let holding = Arc::new(AtomicBool::new(true));
+        let stop_all = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(Barrier::new(7)); // 6 workers (steady=3, while_held=6) + main
+        let retired = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let claimed = Arc::new(Mutex::new(Vec::<(usize, u32)>::new()));
+
+        let mut handles = Vec::new();
+        for idx in 0..6usize {
+            let q = Arc::clone(&queue);
+            let cv = Arc::clone(&available);
+            let h = Arc::clone(&holding);
+            let sa = Arc::clone(&stop_all);
+            let bar = Arc::clone(&entered);
+            let ret = Arc::clone(&retired);
+            let log = Arc::clone(&claimed);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                while let Some(item) = wait_or_retire(
+                    &q,
+                    &cv,
+                    || sa.load(Ordering::Acquire) || leaves_for_phase(idx, 3, 2, h.load(Ordering::Acquire), false),
+                    |items| items.pop_front(),
+                ) {
+                    log.lock().unwrap().push((idx, item));
+                }
+                if idx >= 3 {
+                    ret.lock().unwrap().push(idx);
+                }
+            }));
+        }
+
+        entered.wait();
+        std::thread::sleep(Duration::from_millis(30));
+
+        // Release menu hold under the queue mutex and broadcast to all sleepers.
+        publish_phase_flag(&queue, &available, &holding, false);
+
+        // All 3 hold-only workers (3..6) must exit promptly.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if retired.lock().unwrap().len() == 3 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "hold-only workers did not retire on hold release");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Now enqueue a single item with notify_one(): an eligible steady worker (0..3)
+        // must claim it immediately without getting stranded by a retiring hold-only worker.
+        {
+            let mut q = queue.lock().unwrap();
+            q.push_back(42);
+            available.notify_one();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if claimed.lock().unwrap().len() == 1 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "single notify_one() item was stranded after hold release");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        publish_phase_flag(&queue, &available, &stop_all, true);
+        for h in handles {
+            h.join().unwrap();
+        }
+        let log = claimed.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(log[0].0 < 3 && log[0].1 == 42);
     }
 
     #[test]
@@ -3042,7 +3122,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        publish_phase_done(&queue, &available, &stop_all);
+        publish_phase_flag(&queue, &available, &stop_all, true);
         for h in handles {
             h.join().unwrap();
         }
