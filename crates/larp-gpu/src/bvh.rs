@@ -56,15 +56,48 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
-    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
+    let Some([d0, d1]) = read::<[u32; 2]>(ib) else {
         return 0;
     };
+    let blocks = u64::from(d0 & 0x1FFFF);
+    let need = (blocks * 16) as usize;
+    if need == 0 {
+        return packed_indices_len(d0, d1, &[]);
+    }
+    thread_local! {
+        static RECORDS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    RECORDS.with_borrow_mut(|records| {
+        if records.len() < need {
+            records.resize(need, 0);
+        }
+        let result = if crate::host::read_into((ib + 12) as *const u8, &mut records[..need]) {
+            packed_indices_len(d0, d1, &records[..need])
+        } else {
+            // The records could not be read: the furthest placement falls back
+            // to the format's maximum.
+            packed_indices_len(d0, d1, &[])
+        };
+        // Avoid retaining a multi-megabyte buffer forever after one giant mesh.
+        if records.capacity() > 262_144 {
+            records.clear();
+            records.shrink_to(65_536);
+        }
+        result
+    })
+}
+
+/// The header and block-record arithmetic of [`packed_indices`], pure: the
+/// furthest index placement across `records` (empty when `blocks > 0` falls
+/// back to the format's maximum `0x1FFFF`).
+fn packed_indices_len(d0: u32, d1: u32, records: &[u8]) -> u64 {
     let blocks = u64::from(d0 & 0x1FFFF);
     let triangles = 12 + 16 * blocks;
     let indices = triangles + 4 * u64::from(d1);
     let mut furthest = 0u64;
-    let mut records = vec![0u8; (blocks.min(4096) * 16) as usize];
-    if !records.is_empty() && crate::host::read_into((ib + 12) as *const u8, &mut records) {
+    if blocks == 0 {
+        furthest = 0;
+    } else if !records.is_empty() {
         for r in records.chunks_exact(16) {
             let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
             let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
@@ -315,4 +348,52 @@ pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
         ms(walks.iter().map(|w| w.2).sum()),
         if walk_text.is_empty() { "none".to_owned() } else { walk_text.join(", ") },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::packed_indices_len;
+
+    fn record(high_bit: u32, low16: u32) -> [u8; 16] {
+        let mut r = [0u8; 16];
+        r[0..4].copy_from_slice(&(high_bit << 14).to_le_bytes());
+        r[4..8].copy_from_slice(&(low16 & 0xFFFF).to_le_bytes());
+        r
+    }
+
+    #[test]
+    fn packed_indices_reuses_scratch_across_sizes_and_mutations() {
+        let empty = [0u32, 32u32, 0u32];
+        assert_eq!(super::packed_indices(empty.as_ptr() as u64), packed_indices_len(0, 32, &[]));
+
+        let blocks = 64u32;
+        let d1 = 200u32;
+        let mut buf = Vec::with_capacity(12 + (blocks as usize) * 16);
+        buf.extend_from_slice(&blocks.to_le_bytes());
+        buf.extend_from_slice(&d1.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        for i in 0..blocks {
+            buf.extend_from_slice(&record(0, if i == 50 { 0x2000 } else { 0x100 }));
+        }
+        let addr = buf.as_ptr() as u64;
+        assert_eq!(super::packed_indices(addr), packed_indices_len(blocks, d1, &buf[12..]));
+
+        let off = 12 + 7 * 16;
+        buf[off..off + 16].copy_from_slice(&record(0, 0x9000));
+        assert_eq!(super::packed_indices(addr), packed_indices_len(blocks, d1, &buf[12..]));
+
+        let big_blocks = 20_000u32;
+        let mut big = Vec::with_capacity(12 + (big_blocks as usize) * 16);
+        big.extend_from_slice(&big_blocks.to_le_bytes());
+        big.extend_from_slice(&1024u32.to_le_bytes());
+        big.extend_from_slice(&0u32.to_le_bytes());
+        for i in 0..big_blocks {
+            big.extend_from_slice(&record(0, if i == 19_500 { 0x1_8000 } else { 0x200 }));
+        }
+        assert_eq!(
+            super::packed_indices(big.as_ptr() as u64),
+            packed_indices_len(big_blocks, 1024, &big[12..])
+        );
+        assert_eq!(super::packed_indices(addr), packed_indices_len(blocks, d1, &buf[12..]));
+    }
 }
