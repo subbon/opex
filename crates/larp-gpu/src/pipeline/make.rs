@@ -1663,7 +1663,7 @@ pub fn wait_until_all_made() {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
-    PHASES_DONE.store(true, Ordering::Relaxed);
+    publish_phase_done(&QUEUE, &AVAILABLE, &PHASES_DONE);
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -1989,14 +1989,46 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next(worker: usize) -> Arc<Pending> {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+/// Waits on `available` under `queue` until either `should_retire()` is true
+/// (returning `None` immediately without claiming work) or `pop(&mut q)` yields
+/// an item. Checking `should_retire()` before every `pop` — including after
+/// every condvar wake — ensures sleeping excess workers retire on a phase
+/// transition instead of claiming a post-transition burst item or sleeping
+/// indefinitely.
+fn wait_or_retire<Q, T>(
+    queue: &Mutex<Q>,
+    available: &Condvar,
+    mut should_retire: impl FnMut() -> bool,
+    mut pop: impl FnMut(&mut Q) -> Option<T>,
+) -> Option<T> {
+    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(worker) {
-            return p;
+        if should_retire() {
+            return None;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        if let Some(item) = pop(&mut q) {
+            return Some(item);
+        }
+        q = available.wait(q).unwrap_or_else(|e| e.into_inner());
     }
+}
+
+/// Publishes `flag = true` while holding `queue` and wakes every worker
+/// sleeping on `available` so no waiter can miss the transition before
+/// entering `available.wait`.
+fn publish_phase_done<Q>(queue: &Mutex<Q>, available: &Condvar, flag: &AtomicBool) {
+    let _q = queue.lock().unwrap_or_else(|e| e.into_inner());
+    flag.store(true, Ordering::Release);
+    available.notify_all();
+}
+
+fn next(worker: usize, steady: usize, in_play: usize) -> Option<Arc<Pending>> {
+    wait_or_retire(
+        &QUEUE,
+        &AVAILABLE,
+        || leaves_for_phase(worker, steady, in_play, holding_input(), PHASES_DONE.load(Ordering::Acquire)),
+        |queue| queue.pop(worker),
+    )
 }
 
 /// How many workers make pipelines: three quarters of the logical
@@ -2158,12 +2190,11 @@ fn workers() -> bool {
                     };
                     let mut raised: Option<bool> = None;
                     loop {
-                        if leaves_for_phase(i, steady, in_play, holding_input(), PHASES_DONE.load(Ordering::Relaxed)) {
+                        let asked = Instant::now();
+                        let Some(p) = next(i, steady, in_play) else {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
-                        }
-                        let asked = Instant::now();
-                        let p = next(i);
+                        };
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then
@@ -2890,6 +2921,140 @@ mod tests {
         assert!(!leaves_for_phase(1, 9, 2, false, true));
         assert!(leaves_for_phase(2, 9, 2, false, true));
         assert!(leaves_for_phase(8, 9, 2, false, true));
+    }
+
+    #[test]
+    fn sleeping_excess_workers_retire_on_phase_done_with_no_subsequent_work() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Barrier, Condvar, Mutex};
+
+        let queue = Arc::new(Mutex::new(VecDeque::<u32>::new()));
+        let available = Arc::new(Condvar::new());
+        let phases_done = Arc::new(AtomicBool::new(false));
+        let stop_all = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(Barrier::new(7)); // 6 workers + main
+        let retired = Arc::new(Mutex::new(Vec::<usize>::new()));
+
+        let mut handles = Vec::new();
+        for idx in 0..6usize {
+            let q = Arc::clone(&queue);
+            let cv = Arc::clone(&available);
+            let pd = Arc::clone(&phases_done);
+            let sa = Arc::clone(&stop_all);
+            let bar = Arc::clone(&entered);
+            let ret = Arc::clone(&retired);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                let claimed = wait_or_retire(
+                    &q,
+                    &cv,
+                    || sa.load(Ordering::Acquire) || leaves_for_phase(idx, 6, 2, false, pd.load(Ordering::Acquire)),
+                    |items| items.pop_front(),
+                );
+                assert_eq!(claimed, None, "no work was queued; worker {idx} must not claim anything");
+                if idx >= 2 {
+                    ret.lock().unwrap().push(idx);
+                }
+            }));
+        }
+
+        // Wait until all 6 workers have reached wait_or_retire and parked on the empty queue.
+        entered.wait();
+        std::thread::sleep(Duration::from_millis(30));
+
+        // Publish phase transition with NO subsequent work queued.
+        publish_phase_done(&queue, &available, &phases_done);
+
+        // Excess workers 2..6 must wake and retire promptly without any work arriving.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let n = retired.lock().unwrap().len();
+            if n == 4 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "expected 4 excess workers to retire, only {n} exited");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Cleanly stop the 2 remaining eligible workers (0, 1) and join all threads.
+        publish_phase_done(&queue, &available, &stop_all);
+        for h in handles {
+            h.join().unwrap();
+        }
+        let mut r = retired.lock().unwrap().clone();
+        r.sort_unstable();
+        assert_eq!(r, vec![2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn post_transition_burst_is_claimed_only_by_in_play_workers() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Barrier, Condvar, Mutex};
+
+        let queue = Arc::new(Mutex::new(VecDeque::<u32>::new()));
+        let available = Arc::new(Condvar::new());
+        let phases_done = Arc::new(AtomicBool::new(false));
+        let stop_all = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(Barrier::new(7)); // 6 workers + main
+        let claimed_by = Arc::new(Mutex::new(Vec::<(usize, u32)>::new()));
+
+        let mut handles = Vec::new();
+        for idx in 0..6usize {
+            let q = Arc::clone(&queue);
+            let cv = Arc::clone(&available);
+            let pd = Arc::clone(&phases_done);
+            let sa = Arc::clone(&stop_all);
+            let bar = Arc::clone(&entered);
+            let log = Arc::clone(&claimed_by);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                while let Some(item) = wait_or_retire(
+                    &q,
+                    &cv,
+                    || sa.load(Ordering::Acquire) || leaves_for_phase(idx, 6, 2, false, pd.load(Ordering::Acquire)),
+                    |items| items.pop_front(),
+                ) {
+                    log.lock().unwrap().push((idx, item));
+                }
+            }));
+        }
+
+        // Park all 6 workers on the empty queue before the phase transition.
+        entered.wait();
+        std::thread::sleep(Duration::from_millis(30));
+
+        // Transition to in-play and immediately enqueue a burst of 8 non-zero items.
+        {
+            let mut q = queue.lock().unwrap();
+            phases_done.store(true, Ordering::Release);
+            for item in 1..=8u32 {
+                q.push_back(item);
+            }
+            available.notify_all();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if claimed_by.lock().unwrap().len() == 8 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "burst was not drained in time");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        publish_phase_done(&queue, &available, &stop_all);
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let log = claimed_by.lock().unwrap();
+        assert_eq!(log.len(), 8);
+        for &(worker, item) in log.iter() {
+            assert!(worker < 2, "retired worker {worker} must not claim post-transition item {item}");
+        }
+        let mut items: Vec<u32> = log.iter().map(|&(_, item)| item).collect();
+        items.sort_unstable();
+        assert_eq!(items, (1..=8).collect::<Vec<_>>());
     }
 
     #[test]
