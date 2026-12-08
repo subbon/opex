@@ -122,6 +122,9 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// The 1x1 mid-grey stand-in for plain 2D shader views waiting for an
+    /// upload or unmade ([`Host::neutral_texture`]), in `NEUTRAL_SHADER_READ`.
+    neutral: OnceLock<ID3D12Resource>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -3247,7 +3250,13 @@ fn create() -> windows::core::Result<Host> {
             software = software_adapter,
             "host device: native 16-bit shader ops"
         );
-        tracing::info!(enabled = larp_shader::emit::root_cbv_srv_enabled(), "host device: LARP_ROOT_CBV_SRV");
+        tracing::info!(enabled = larp_shader::emit::root_cbv_srv_enabled(), "host device: LARP_ROOT_CBV_SRV");`r`n        let neutral = OnceLock::new();
+        match make_neutral_texture(&device, &queue) {
+            Ok(texture) => {
+                let _ = neutral.set(texture);
+            }
+            Err(e) => tracing::warn!(error = %e, "grey stand-in texture unavailable"),
+        }
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -3272,6 +3281,7 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             pix_queue_events: [Mutex::default(), Mutex::default()],
             adapter,
+            neutral,
         })
     }
 }
@@ -14357,6 +14367,11 @@ impl Host {
         }
     }
 
+    /// The grey stand-in for plain 2D shader views, if created at startup.
+    pub(crate) fn neutral_texture(&self) -> Option<&ID3D12Resource> {
+        self.neutral.get()
+    }
+
     /// A buffer in the upload heap, mapped for writing, counted in `pool`
     /// (`crate::hostmem`).
     #[track_caller]
@@ -19111,6 +19126,17 @@ mod lazy_touch_and_submit_tests {
 
 #[cfg(test)]
 pub(crate) mod wait_test_support;
+/// The frame meter's methods ([`Meter`]).
+mod meter;
+/// `LARP_CARD_WAIT=report|1` (cnf-extras): timed, sliced card waits with a removed-device check and a bound.
+mod cardwait;
+/// `LARP_COPY_SCATTER`: the fed heap's copies as dispatches.
+pub(crate) mod scatter;
+/// The grey stand-in for 2D texture views not made yet (larpcity #1818).
+mod neutral;
+pub(crate) use neutral::make_neutral_texture;
+#[cfg(test)]
+pub(crate) use neutral::NEUTRAL_SHADER_READ;
 
 #[cfg(test)]
 mod switch_tests {

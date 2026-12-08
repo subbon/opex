@@ -1253,19 +1253,25 @@ impl HostHeap {
         if key == 0 {
             return;
         }
-        match view_at(key as u32, (key >> 32) as u32) {
+        // A plain 2D texture's slot samples grey, not zeros: zeros read through the
+        // title's YCoCg and two-channel normals are green (larpcity #1818).
+        let stand_in = match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => {
-                null_for(&view, self.cpu(index));
                 self.null_kind[index as usize]
                     .store(null_kind_for(&view), std::sync::atomic::Ordering::Relaxed);
+                neutral_for(&view, self.cpu(index))
             }
             None => {
                 null_view(self.cpu(index));
                 self.null_kind[index as usize]
                     .store(NULL_KIND_DEFAULT_SRV, std::sync::atomic::Ordering::Relaxed);
+                None
             }
+        };
+        match stand_in {
+            Some(texture) => self.keep_shown(index, texture),
+            None => self.keep(index, None),
         }
-        self.keep(index, None);
     }
 
     /// The title slots that hold buffer views.
@@ -1460,7 +1466,8 @@ impl HostHeap {
             make(view, self.cpu(index))
         };
         if kept.is_none() {
-            null_for(view, self.cpu(index));
+            // Plain 2D: `Host`'s `'static` grey texture, which lists need not hold.
+            let _ = neutral_for(view, self.cpu(index));
         }
         self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
         let kept = kept.map(|k| k.0);
@@ -1954,6 +1961,7 @@ impl HostHeap {
                 make(&view, self.cpu(index))
             };
             let mut skip_keep_none = false;
+            let mut stand_in: Option<&'static ID3D12Resource> = None;
             if kept.is_none() && !self.sampler {
                 let wanted = null_kind_for(&view);
                 if crate::perf_flags::opt_view_mirror()
@@ -1963,7 +1971,8 @@ impl HostHeap {
                 {
                     skip_keep_none = true;
                 } else {
-                    null_for(&view, self.cpu(index));
+                    // A plain 2D texture waiting for its upload samples grey (see `unmake`).
+                    stand_in = neutral_for(&view, self.cpu(index));
                     self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Relaxed);
                 }
             } else if kept.is_some() {
@@ -1986,7 +1995,11 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
             if !skip_keep_none {
-                self.keep(index, kept.flatten());
+                match (kept.flatten(), stand_in) {
+                    (Some(resource), _) => self.keep(index, Some(resource)),
+                    (None, Some(texture)) => self.keep_shown(index, texture),
+                    (None, None) => self.keep(index, None),
+                }
             }
         }
         Some(view)
@@ -3919,6 +3932,49 @@ pub(crate) mod texture_check {
     }
 }
 
+/// Binds `Host`'s 1x1 mid-grey texture at `at` for a plain 2D shader view and
+/// returns it for [`HostHeap::keep_shown`]. Anything else, 2D arrays included
+/// (a one-slice stand-in cannot serve slices past 0), gets [`null_for`].
+fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<&'static ID3D12Resource> {
+    const TEXTURE2D: u32 = 4;
+    let format = match view {
+        View::Shader(_, Some(desc)) if desc[1] == TEXTURE2D => DXGI_FORMAT(desc[0] as i32),
+        View::Placed(false, resource, desc) if resource[0] != 1 && desc[1] == TEXTURE2D => {
+            DXGI_FORMAT(desc[0] as i32)
+        }
+        _ => DXGI_FORMAT_UNKNOWN,
+    };
+    // The stand-in is sampled as a float4. Keep typed integer and depth views null.
+    let is_2d = matches!(format,
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        | DXGI_FORMAT_R8G8_UNORM | DXGI_FORMAT_R8G8_SNORM
+        | DXGI_FORMAT_BC1_UNORM | DXGI_FORMAT_BC1_UNORM_SRGB
+        | DXGI_FORMAT_BC2_UNORM | DXGI_FORMAT_BC2_UNORM_SRGB
+        | DXGI_FORMAT_BC3_UNORM | DXGI_FORMAT_BC3_UNORM_SRGB
+        | DXGI_FORMAT_BC4_UNORM | DXGI_FORMAT_BC4_SNORM
+        | DXGI_FORMAT_BC5_UNORM | DXGI_FORMAT_BC5_SNORM
+        | DXGI_FORMAT_BC6H_UF16 | DXGI_FORMAT_BC6H_SF16
+        | DXGI_FORMAT_BC7_UNORM | DXGI_FORMAT_BC7_UNORM_SRGB
+    );
+    let Some(host) = host() else { return None };
+    let Some(texture) = is_2d.then(|| host.neutral_texture()).flatten() else {
+        null_for(view, at);
+        return None;
+    };
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+        },
+    };
+    // SAFETY: a slot of our heap; a live `'static` texture in shader-read state.
+    unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    crate::shows::wrote(at, Some(texture), "neutral");
+    Some(texture)
+}
+
 /// A null view of the kind `view` is, for a slot whose view the host
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
@@ -5257,5 +5313,118 @@ mod tests {
         // SAFETY: a valid slot of a live heap.
         unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, None, heap.cpu(0)) };
         assert!(host.log_messages().is_some(), "the debug layer is not on: the test told nothing");
+    }
+
+    #[test]
+    fn neutral_for_binds_plain_2d_and_leaves_2d_arrays_null() {
+        use windows::core::Interface;
+        let Some(host) = host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        let expected = host.neutral_texture().expect("the grey texture");
+        // SAFETY: a local 2-slot CBV/SRV/UAV heap on the host device.
+        let heap: ID3D12DescriptorHeap = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 2,
+                ..Default::default()
+            })
+        }
+        .expect("descriptor heap");
+        let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        let inc = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        let slot1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + inc as usize };
+        let plain_2d = View::Shader(0, Some([28, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+        let first = neutral_for(&plain_2d, start).expect("a plain 2D view gets the grey texture");
+        assert_eq!(first.as_raw(), expected.as_raw());
+        assert_eq!(neutral_for(&plain_2d, start).map(|t| t.as_raw()), Some(first.as_raw()));
+        let array_2d = View::Shader(0, Some([28, 5, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(neutral_for(&array_2d, slot1).is_none(), "a 2D array keeps its null view");
+    }
+
+    #[test]
+    fn neutral_texture_is_mid_grey_in_shader_read_state() {
+        use windows::core::Interface;
+        let Some(host) = host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        // SAFETY: a standalone direct queue; the copy back reads texel (0, 0)
+        // after a `NEUTRAL_SHADER_READ -> COPY_SOURCE` transition.
+        unsafe {
+            let device = &host.device;
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("direct queue");
+            let tex = crate::host::make_neutral_texture(device, &queue).expect("make_neutral_texture");
+            let mut readback: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: 256,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut readback,
+                )
+                .expect("readback buffer");
+            let readback = readback.expect("readback buffer");
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("allocator");
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).expect("list");
+            list.ResourceBarrier(&[crate::host::transition(
+                &tex,
+                crate::host::NEUTRAL_SHADER_READ,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(readback.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: 1,
+                            Height: 1,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            let _ = std::mem::ManuallyDrop::into_inner(dst.pResource);
+            let _ = std::mem::ManuallyDrop::into_inner(src.pResource);
+            list.Close().expect("close");
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            queue.ExecuteCommandLists(&[Some(list.cast().expect("cast"))]);
+            queue.Signal(&fence, 1).expect("signal");
+            fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).expect("wait");
+            let mut ptr = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut ptr)).expect("map readback");
+            let texel = std::slice::from_raw_parts(ptr.cast::<u8>(), 4).to_vec();
+            readback.Unmap(0, None);
+            assert_eq!(texel, [0x80; 4]);
+        }
     }
 }
