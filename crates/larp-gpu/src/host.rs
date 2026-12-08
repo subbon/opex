@@ -12219,13 +12219,16 @@ impl HostList {
         if copy.shape() != [1, 1, 1] {
             return None;
         }
-        let mut layout = copy.layouts().first()?.1;
-        for (held, _sub, stated) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            if std::sync::Arc::ptr_eq(held, copy) {
-                layout = *stated;
-            }
-        }
-        Some(layout)
+        self.layout_of_now(copy, 0)
+    }
+
+    /// As [`HostList::layout_now`], of subresource `subresource` (by its
+    /// index) of a texture of any shape (larpcity #2259).
+    pub(crate) fn layout_of_now(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, subresource: u32) -> Option<u32> {
+        let initial = copy.layout_of(subresource)?;
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let own = entries.iter().filter(|(held, ..)| std::sync::Arc::ptr_eq(held, copy)).map(|(_, sub, stated)| (*sub, *stated));
+        crate::barriers::resolve_subresource_layout(copy.shape(), initial, own, subresource)
     }
 
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
