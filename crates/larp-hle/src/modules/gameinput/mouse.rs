@@ -2685,7 +2685,7 @@ pub fn handle_window_message(
         crate::mapmouse::is_map_active()
     };
     let menu_open = crate::settings::is_open();
-    if should_hide_play_cursor(
+    if message == wm::WM_SETCURSOR && should_hide_play_cursor(
         message,
         lparam,
         !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd },
