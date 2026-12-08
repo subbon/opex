@@ -1346,6 +1346,31 @@ pub(super) fn scalar_escapes(p: &Program, st: &Structured) -> Option<Vec<(usize,
     Some(out)
 }
 
+/// A conditional scalar assignment is one assignment per console wave, not per
+/// thread. Select the whole-wave branch when a live numeric scalar joins the
+/// bypass edge. Mask registers are represented separately by structurisation.
+pub(super) fn escaping_execz_branches(program: &Program, structured: &Structured) -> HashSet<usize> {
+    let mut branches = HashSet::new();
+    for (guard, block) in program.blocks.iter().enumerate() {
+        let Exit::Branch { taken, not_taken } = block.exit else { continue };
+        if !block.insts.last().is_some_and(|inst| inst.name() == "s_cbranch_execz") { continue; }
+        let arm = &program.blocks[not_taken];
+        if arm.preds != [guard] || arm.exit != Exit::Jump(taken) { continue; }
+        let join = &program.blocks[taken];
+        let Some(edge) = join.preds.iter().position(|&pred| pred == not_taken) else { continue };
+        let Some(restore) = join.insts.first() else { continue };
+        if !matches!(restore.name(), "s_mov_b32" | "s_mov_b64" | "s_or_b32" | "s_or_b64")
+            || restore.write(Reg::S(EXEC)).is_none() { continue; }
+        if join.phis.iter().any(|phi| matches!(phi.reg, Reg::S(0..=105))
+            && !structured.masks.contains_key(&phi.value) && !structured.highs.contains_key(&phi.value)
+            && arm.insts.iter().any(|inst| matches!(inst.fields, Fields::Sop { .. }) && inst.write(phi.reg) == Some(phi.args[edge]))
+            && join.insts.iter().skip(1).any(|inst| matches!(&inst.fields, Fields::Valu(valu) if valu.src.iter().any(|operand| matches!(operand, Operand::Scalar { code, .. } if Reg::S(*code) == phi.reg))) && inst.read(phi.reg) == Some(phi.value))) {
+            branches.insert(guard);
+        }
+    }
+    branches
+}
+
 /// The per-lane branches (by block) whose regions hold a block of `needs` (blocks where two
 /// host waves must meet, [`take_needs`]): the ones to take wave-wide
 /// ([`crate::structure::structure_wide`]) so that every lane runs those blocks. None if one

@@ -264,7 +264,7 @@ mod gpu {
                 slot: 1,
             }],
             io: StageIo::Cs(ComputeIo {
-                rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
+                rsrc2: 5 << 1 | u32::from(body.contains(&S_BARRIER)) << 15, // 5 user SGPRs: s0..s4
                 threads,
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -469,6 +469,37 @@ mod gpu {
     /// read zeros (the table's descriptor is the raw view at heap slot 0),
     /// but the table of strides, which holds `typed`'s.
     fn run(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>) -> Result<Vec<u32>, String> {
+        run_and_read(host, shader, cases, typed, 1)
+    }
+
+    fn wave_hosts(width: u32) -> Vec<(String, Host)> {
+        let mut hosts = Vec::new();
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(Default::default()).unwrap();
+            for index in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(index) else { break };
+                let desc = adapter.GetDesc1().unwrap();
+                if desc.Flags & 2 != 0 { continue; }
+                let mut device: Option<ID3D12Device> = None;
+                if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() { continue; }
+                let device = device.unwrap();
+                let mut caps = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+                if device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut caps).cast(), size_of_val(&caps) as u32).is_err()
+                    || !caps.WaveOps.as_bool() || !(caps.WaveLaneCountMin..=caps.WaveLaneCountMax).contains(&width) { continue; }
+                let end = desc.Description.iter().position(|&unit| unit == 0).unwrap_or(desc.Description.len());
+                hosts.push((String::from_utf16_lossy(&desc.Description[..end]), Host { device }));
+            }
+        }
+        hosts
+    }
+
+    fn run_words(host: &Host, shader: &HostShader, case: [u32; 4], words: usize) -> Result<Vec<u32>, String> {
+        run_and_read(host, shader, &[case], None, words)
+    }
+
+    fn run_and_read(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>, words: usize) -> Result<Vec<u32>, String> {
+        assert!((1..=1024).contains(&words));
+        let bytes = 4 * words as u64;
         let (root, pso) = host.compute_pipeline(shader)?;
         let device = &host.device;
         let n = cases.len() as u64;
@@ -486,9 +517,9 @@ mod gpu {
             let list: ID3D12GraphicsCommandList = device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
                 .map_err(|e| e.to_string())?;
-            let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let target = buffer(device, bytes.max(256), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
-            let back = buffer(device, 4 * n.max(1), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let back = buffer(device, bytes * n.max(1), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
             let heap: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -503,7 +534,7 @@ mod gpu {
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_UAV {
                         FirstElement: 0,
-                        NumElements: 64,
+                        NumElements: words.max(64) as u32,
                         Flags: D3D12_BUFFER_UAV_FLAG_RAW,
                         ..Default::default()
                     },
@@ -605,7 +636,7 @@ mod gpu {
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
-                list.CopyBufferRegion(&back, 4 * i as u64, &target, 0, 4);
+                list.CopyBufferRegion(&back, bytes * i as u64, &target, 0, bytes);
                 list.ResourceBarrier(&[transition(
                     &target,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -628,7 +659,7 @@ mod gpu {
             }
             let mut p = std::ptr::null_mut();
             back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
-            let out = std::slice::from_raw_parts(p.cast::<u32>(), cases.len()).to_vec();
+            let out = std::slice::from_raw_parts(p.cast::<u32>(), words * cases.len()).to_vec();
             back.Unmap(0, None);
             Ok(out)
         }
@@ -1168,6 +1199,39 @@ mod gpu {
     /// SOP2 `s_or_b64 exec, exec, s[s:s+1]`.
     const fn s_or_exec64(s: u32) -> u32 {
         0x8000_0000 | 0x11 << 23 | EXEC_LO << 16 | s << 8 | EXEC_LO
+    }
+
+    #[test]
+    fn execz_scalar_and_group_barrier_readback() {
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut devices = 0;
+        for width in [32, 64] {
+            let previous = lower::TEST_HOST_WAVE32.replace(Some(width == 32));
+            for (adapter, host) in wave_hosts(width) {
+                devices += 1;
+                for selected in [0, 32, 64, 255] {
+                    let compare = if selected == 255 { 0x7d84_00c1 } else { v_cmp_eq_v0(selected) };
+                    let mut words = vec![s_mov_b32(16, 129), compare, s_and_saveexec_vcc64(20), s_cbranch_execz(1),
+                        s_mov_b32(16, 130), s_or_exec64(20), vop1(1, 5, 16), 0x340c_0082];
+                    let mut store = mubuf(0x1c, 5, 6, 8, false, 4);
+                    store[0] |= 1 << 12;
+                    words.extend(store);
+                    let shader = build_cs_with(&words, false, [128, 1, 1], true, true);
+                    let result = run_words(&host, &shader, [0; 4], 129).unwrap();
+                    for lane in 0..128 { assert_eq!(result[lane+1], if lane as u32 / 64 == selected / 64 {2} else {1}, "{adapter} {width} selected {selected} lane {lane}"); }
+                }
+                let mut body = vec![0x340c_0082, 0x3a0e_00c0, 0x340e_0e82, 0xd834_0000, 0x0000_0006, 0x360a_0081, 0x7d84_0a80,
+                    s_and_saveexec_vcc64(20), s_cbranch_execz(1), S_BARRIER, s_or_exec64(20), 0xd8d8_0000, 0x0500_0007, 0xbf8c_c07f];
+                let mut store = mubuf(0x1c, 5, 6, 8, false, 4);
+                store[0] |= 1 << 12;
+                body.extend(store);
+                let shader = build_cs_with(&body, false, [128,1,1], true, true);
+                let result = run_words(&host, &shader, [0;4], 129).unwrap();
+                for lane in 0..128 { assert_eq!(result[lane+1], (lane ^ 64) as u32, "{adapter} {width} lane {lane}"); }
+            }
+            lower::TEST_HOST_WAVE32.set(previous);
+        }
+        assert!(devices > 0, "no wave-capable adapter");
     }
 
     /// The heap handles (`(sampler, nonuniform)`) that translating `body` (a wave64 program
