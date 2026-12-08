@@ -754,12 +754,14 @@ struct Scratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
+    viewed: Vec<(u32, ResourceType)>,
+    kinds: Vec<Option<ResourceType>>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
+        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed, kinds } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -768,6 +770,8 @@ impl Scratch {
         words.reuse();
         starts.reuse();
         selected.reuse();
+        viewed.reuse();
+        kinds.reuse();
     }
 }
 
@@ -3176,6 +3180,7 @@ impl State {
                     "draw: dropped, its tables' lists could not be made (a table nothing described, no scratch memory or \
                      no free slot)"
                 );
+                self.scratch.made = made;
                 return false;
             }
             // What the shader stores through root views and raw addresses is
@@ -3189,6 +3194,7 @@ impl State {
                 let writes = writes && t.stores_by_address;
                 let Some(ready) = self.memory_ready(list, compute, writes) else {
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
+                    self.scratch.made = made;
                     return false;
                 };
                 Some(ready)
@@ -5012,13 +5018,17 @@ impl State {
         let mut words = std::mem::take(&mut self.scratch.words);
         let mut starts = std::mem::take(&mut self.scratch.starts);
         let mut selected = std::mem::take(&mut self.scratch.selected);
+        let mut viewed = std::mem::take(&mut self.scratch.viewed);
+        let mut kinds = std::mem::take(&mut self.scratch.kinds);
         words.clear();
         starts.clear();
-        let lists = (&mut words, &mut starts, &mut selected);
+        let lists = (&mut words, &mut starts, &mut selected, &mut viewed, &mut kinds);
         let handle = self.stage_lists(list, t, plan, compute, made, lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
+        self.scratch.viewed = viewed;
+        self.scratch.kinds = kinds;
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
             drawstat::add(drawstat::LIST_DROPPED, 1);
@@ -5049,7 +5059,13 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
-        (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
+        (words, starts, selected, viewed, kinds): (
+            &mut Vec<u32>,
+            &mut Vec<Placed>,
+            &mut Vec<u32>,
+            &mut Vec<(u32, ResourceType)>,
+            &mut Vec<Option<ResourceType>>,
+        ),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -5164,15 +5180,21 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            let viewed: Vec<(u32, ResourceType)> = built
-                .bytes
-                .iter()
-                .filter(|&&k| {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    (table_plan.every_slot || slot) && reads.has(k)
-                })
-                .filter_map(|&k| Some((k, entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .collect();
+            viewed.clear();
+            if !built.bytes.is_empty() {
+                viewed.extend(
+                    built
+                        .bytes
+                        .iter()
+                        .filter(|&&k| {
+                            let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+                            (table_plan.every_slot || slot) && reads.has(k)
+                        })
+                        .filter_map(|&k| {
+                            Some((k, entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?)))
+                        }),
+                );
+            }
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -5192,14 +5214,16 @@ impl State {
                 // entry as. A place the layout does not name has no twin:
                 // the title wrote no record there, and it reads the null
                 // slot as in the table's list.
-                let kinds: Vec<Option<ResourceType>> = twins
-                    .iter()
-                    .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e)))
-                    .collect();
+                kinds.clear();
                 if !twins.is_empty() {
+                    kinds.extend(
+                        twins
+                            .iter()
+                            .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e))),
+                    );
                     crate::halves::add(crate::halves::N::Fresh, 1);
                 }
-                for ((k, view, twin), kind) in twins.iter().zip(kinds) {
+                for ((k, view, twin), &kind) in twins.iter().zip(kinds.iter()) {
                     let Some(kind) = kind else {
                         continue;
                     };
@@ -5211,7 +5235,7 @@ impl State {
                 if table_plan.every_slot {
                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                 }
-                for (k, kind) in viewed {
+                for &(k, kind) in viewed.iter() {
                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
