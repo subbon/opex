@@ -2059,8 +2059,10 @@ fn in_play_workers_for(steady: usize) -> usize {
 
 /// How many workers make pipelines: `(steady, while_held, in_play)`.
 ///
-/// `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU` can override all three with
-/// `low`, `medium`, `high`, `max` or a number.
+/// `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU` set the startup/hold worker
+/// count with `low`, `medium`, `high`, `max` or a number; the in-play count is
+/// independently capped to at most 2 so bundled launchers with
+/// `LARP_PRELOAD_THREADS=high` also retire excess compiler workers in play.
 fn worker_count() -> (usize, usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
@@ -2077,7 +2079,7 @@ fn worker_count() -> (usize, usize, usize) {
         None => None,
     };
     let (workers, while_held, in_play) = match asked {
-        Some(n) => (n, n, n),
+        Some(n) => (n, n, in_play_workers_for(n)),
         None => (default, hold_workers_for(logical, ram_gib), in_play_workers_for(default)),
     };
     tracing::info!(workers, while_held, in_play, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
@@ -2922,6 +2924,15 @@ mod tests {
         assert!(!leaves_for_phase(1, 9, 2, false, true));
         assert!(leaves_for_phase(2, 9, 2, false, true));
         assert!(leaves_for_phase(8, 9, 2, false, true));
+    }
+
+    #[test]
+    fn in_play_cap_applies_even_with_an_explicit_startup_override() {
+        // Bundled launchers set LARP_PRELOAD_THREADS=high; the in-play count
+        // must be capped independently of that startup override.
+        assert_eq!(in_play_workers_for(12), 2);
+        assert_eq!(in_play_workers_for(24), 2);
+        assert_eq!(in_play_workers_for(1), 1);
     }
 
     #[test]
