@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, Converter};
-use larp_shader::emit::{HostShader, StaticSampler, UserData};
+use larp_shader::emit::{DirectConstant, HostShader, StaticSampler, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
@@ -102,6 +102,15 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     translation(container, "shader.dxil", translate)
 }
 
+/// The translation of a console shader container with every table constant
+/// view read through the lists (`larp_shader::emit::translate_with_lists`),
+/// for a program with a replacement (`crate::shader_replace`), whose code
+/// reads them so: an entry of its own, beside the program's translation.
+pub(crate) fn host_shader_with_lists(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_with_lists(c).map_err(|e| e.to_string());
+    translation(container, "shader-lists.dxil", translate)
+}
+
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
@@ -145,8 +154,9 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         self.id
     }
     fn version(&self) -> u32 {
-        // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
+        // Version 1 did not distinguish translations made for 32-lane hosts; 2 had no
+        // `direct_constants`.
+        3
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
@@ -319,6 +329,12 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, s.direct_constants.len() as u32);
+    for d in &s.direct_constants {
+        for value in [u32::from(d.root_slot), u32::from(d.table_param), d.entry, d.end] {
+            word(&mut out, value);
+        }
+    }
     out
 }
 
@@ -404,6 +420,17 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let mut direct_constants = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        direct_constants.push(DirectConstant {
+            root_slot: u8::try_from(r.word()?).ok().filter(|&s| larp_shader::emit::is_direct_constant_slot(s))?,
+            table_param: u8::try_from(r.word()?).ok()?,
+            entry: r.word()?,
+            // (The host keeps that many bytes readable: none read is no entry's.)
+            end: r.word().filter(|end| (1..=1 << 16).contains(end))?,
+        });
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -419,7 +446,30 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        direct_constants,
     })
+}
+
+/// An entry of a translation with root SRVs of table constant views reads
+/// back as it was written, and one cut short or with a slot that is not one
+/// of theirs does not.
+#[test]
+fn direct_constants_read_back_as_written() {
+    use larp_shader::emit::SLOT_DIRECT_BASE;
+    let mut s = larp_shader::emit::host::stub_ps();
+    s.root_srvs = vec![SLOT_DIRECT_BASE, SLOT_DIRECT_BASE + 1];
+    s.direct_constants = vec![
+        DirectConstant { root_slot: SLOT_DIRECT_BASE, table_param: 3, entry: 7, end: 64 },
+        DirectConstant { root_slot: SLOT_DIRECT_BASE + 1, table_param: 0, entry: 0, end: 1 << 16 },
+    ];
+    let bytes = encode(&s);
+    assert_eq!(decode(&bytes), Some(s.clone()));
+    assert_eq!(decode(&bytes[..bytes.len() - 4]), None);
+    let mut other = s.clone();
+    other.direct_constants[0].root_slot = larp_shader::emit::SLOT_TABLES;
+    assert_eq!(decode(&encode(&other)), None);
+    s.direct_constants.clear();
+    assert_ne!(encode(&s), bytes);
 }
 
 #[cfg(test)]
