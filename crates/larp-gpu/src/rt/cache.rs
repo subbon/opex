@@ -48,7 +48,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::{Lease, PostBuild, Range};
+use super::{Lease, PostBuild};
 
 pub(crate) const OFF: u8 = 0;
 pub(crate) const REPORT: u8 = 1;
@@ -293,7 +293,7 @@ struct Entry {
 /// What `1` keeps of a built structure.
 struct Kept {
     lease: Arc<Lease>,
-    range: Option<Arc<Range>>,
+    range: Option<super::OwnedRange>,
     compacted: Option<(Arc<PostBuild>, u32)>,
     compactable: bool,
     /// The list that built it was submitted.
@@ -318,7 +318,7 @@ fn with<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
 /// What a hit maps at the name.
 pub(super) struct Hit {
     pub(super) lease: Arc<Lease>,
-    pub(super) range: Option<Arc<Range>>,
+    pub(super) range: Option<super::OwnedRange>,
     pub(super) compacted: Option<(Arc<PostBuild>, u32)>,
     pub(super) compactable: bool,
 }
@@ -346,7 +346,7 @@ pub(super) fn look(keyed: &Keyed) -> Option<Hit> {
         let hit = match &e.kept {
             Some(k) if k.sent.load(Ordering::Acquire) => Some(Hit {
                 lease: k.lease.clone(),
-                range: k.range.clone(),
+                range: k.range.as_ref().map(super::OwnedRange::share),
                 compacted: k.compacted.clone(),
                 compactable: k.compactable,
             }),
@@ -377,7 +377,13 @@ pub(super) fn built(l: &crate::host::HostList, dest: u64, keyed: Keyed, result_b
         let Some(lease) = s.lease.clone() else { return };
         lease.cached.store(true, Ordering::Relaxed);
         let sent = Arc::new(AtomicBool::new(false));
-        Some(Kept { lease, range: s.range.clone(), compacted: s.compacted.clone(), compactable: s.compactable, sent })
+        Some(Kept {
+            lease,
+            range: s.range.as_ref().map(super::OwnedRange::share),
+            compacted: s.compacted.clone(),
+            compactable: s.compactable,
+            sent,
+        })
     } else {
         None
     };
@@ -385,7 +391,7 @@ pub(super) fn built(l: &crate::host::HostList, dest: u64, keyed: Keyed, result_b
         let sent = k.sent.clone();
         l.defer_host(move || sent.store(true, Ordering::Release));
     }
-    let bytes = kept.as_ref().map_or(result_bytes, |k| k.lease.len + k.range.as_ref().map_or(0, |r| r.len));
+    let bytes = kept.as_ref().map_or(result_bytes, |k| k.lease.len + k.range.as_ref().map_or(0, |r| r.arc().len));
     let gone = with(|c| {
         let mut gone = Vec::new();
         if let Some(old) = c.by_key.insert(keyed.key, Entry { bytes, used: now, places: keyed.places, full: keyed.full, kept }) {
