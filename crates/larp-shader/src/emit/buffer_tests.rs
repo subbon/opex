@@ -1204,11 +1204,11 @@ mod gpu {
     #[test]
     fn execz_scalar_and_group_barrier_readback() {
         let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut devices = 0;
         for width in [32, 64] {
+            let hosts = wave_hosts(width);
+            assert!(!hosts.is_empty(), "EXECZ readback requires a D3D12 adapter supporting wave{width}; none found");
             let previous = lower::TEST_HOST_WAVE32.replace(Some(width == 32));
-            for (adapter, host) in wave_hosts(width) {
-                devices += 1;
+            for (adapter, host) in hosts {
                 for selected in [0, 32, 64, 255] {
                     let compare = if selected == 255 { 0x7d84_00c1 } else { v_cmp_eq_v0(selected) };
                     let mut words = vec![s_mov_b32(16, 129), compare, s_and_saveexec_vcc64(20), s_cbranch_execz(1),
@@ -1228,10 +1228,10 @@ mod gpu {
                 let shader = build_cs_with(&body, false, [128,1,1], true, true);
                 let result = run_words(&host, &shader, [0;4], 129).unwrap();
                 for lane in 0..128 { assert_eq!(result[lane+1], (lane ^ 64) as u32, "{adapter} {width} lane {lane}"); }
+                eprintln!("EXECZ scalar and group barrier readbacks passed: {adapter}, wave{width} target");
             }
             lower::TEST_HOST_WAVE32.set(previous);
         }
-        assert!(devices > 0, "no wave-capable adapter");
     }
 
     /// The heap handles (`(sampler, nonuniform)`) that translating `body` (a wave64 program
