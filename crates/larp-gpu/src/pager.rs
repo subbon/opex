@@ -187,6 +187,33 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     (process_budget.min(physical) / 3) & !0xFFFF
 }
 
+/// Maximum allocation size eligible for the small-allocation budget reserve
+/// (`256 KiB`: covers 64 KiB small pages, UI/map tiles, and 213 KiB phone
+/// gallery thumbnails while keeping large world textures/geometry strictly
+/// bounded by `g_mem_stream_pool_budget`).
+const SMALL_RESERVE_MAX_ALLOC: u64 = 256 << 10;
+/// Protected headroom above a lowered `g_mem_stream_pool_budget` reserved
+/// exclusively for small allocations (`<= SMALL_RESERVE_MAX_ALLOC`), clamped
+/// to [`NATIVE_BUDGET`].
+const SMALL_RESERVE_BYTES: u64 = 128 << 20;
+/// The title's native `g_mem_stream_pool_budget` before [`lower_budget`]
+/// lowered it (`0` if never lowered).
+static NATIVE_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the effective pool budget ceiling for a hand-out of `bytes`:
+/// large allocations always respect `budget`, while small allocations
+/// (`<= SMALL_RESERVE_MAX_ALLOC`) may draw from up to [`SMALL_RESERVE_BYTES`]
+/// above a lowered `budget` (never exceeding `native_budget`) so UI/map/phone
+/// gallery thumbnails are not starved when large world streams fill `budget`.
+#[inline]
+fn budget_limit_for(bytes: u64, budget: u64, native_budget: u64) -> u64 {
+    if bytes <= SMALL_RESERVE_MAX_ALLOC && native_budget > budget {
+        budget.saturating_add(SMALL_RESERVE_BYTES).min(native_budget)
+    } else {
+        budget
+    }
+}
+
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
 /// [`lower_budget`] lowers it.
 static BUDGET_FROM: AtomicU8 = AtomicU8::new(BUDGET_TITLES);
@@ -262,6 +289,7 @@ fn lower_budget() {
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
+    NATIVE_BUDGET.store(own, Relaxed);
     BUDGET_FROM.store(from, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
@@ -715,7 +743,8 @@ impl State {
             }
         }
         let asked = u64::from(n) * SLOT as u64;
-        if t.used() == t.budget() {
+        let limit = budget_limit_for(PAGE as u64, t.budget(), NATIVE_BUDGET.load(Relaxed));
+        if t.used().saturating_add(PAGE as u64) > limit {
             refuse(REFUSED_BUDGET, asked);
             return None;
         }
@@ -838,7 +867,8 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         }
     }
     let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
-    if t.used().wrapping_add(total) > t.budget() {
+    let limit = budget_limit_for(total, t.budget(), NATIVE_BUDGET.load(Relaxed));
+    if t.used().saturating_add(total) > limit {
         t.starve();
         refuse(REFUSED_BUDGET, total);
         return false;
@@ -1283,6 +1313,29 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+    }
+
+    #[test]
+    fn small_alloc_reserve_protects_small_handouts_without_raising_large_cap() {
+        const KIB: u64 = 1 << 10;
+        const MIB: u64 = 1 << 20;
+        let lowered = 2800 * MIB;
+        let native = 6236 * MIB;
+
+        // Small allocations (<= 256 KiB) get up to +128 MiB reserve above a lowered budget.
+        assert_eq!(budget_limit_for(64 * KIB, lowered, native), (2800 + 128) * MIB);
+        assert_eq!(budget_limit_for(256 * KIB, lowered, native), (2800 + 128) * MIB);
+
+        // Large allocations (> 256 KiB) remain strictly bounded by the lowered budget.
+        assert_eq!(budget_limit_for(320 * KIB, lowered, native), lowered);
+        assert_eq!(budget_limit_for(4 * MIB, lowered, native), lowered);
+
+        // Unlowered / native pools (native == 0 or budget >= native) never exceed budget.
+        assert_eq!(budget_limit_for(64 * KIB, native, 0), native);
+        assert_eq!(budget_limit_for(64 * KIB, native, native), native);
+
+        // Near-native lowered budget is clamped to the native ceiling.
+        assert_eq!(budget_limit_for(64 * KIB, (6236 - 32) * MIB, native), native);
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
