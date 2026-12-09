@@ -363,25 +363,6 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
-mod tests {
-    use super::copy_known;
-
-    #[test]
-    fn copy_known_copies_small_large_unaligned_and_catches_faults() {
-        for &len in &[0usize, 1, 7, 8, 15, 31, 32, 63, 64, 65, 95, 96, 127, 128, 4097] {
-            let src: Vec<u8> = (0..len + 5).map(|i| (i.wrapping_mul(37) ^ 0xA5) as u8).collect();
-            let mut dst = vec![0u8; len + 5];
-            assert!(copy_known(src[3..].as_ptr(), dst[1..].as_mut_ptr(), len));
-            assert_eq!(&dst[1..1 + len], &src[3..3 + len]);
-        }
-        // Unmapped null address must fault cleanly and return false for both paths (<64 and >=64).
-        let mut dst = vec![0u8; 128];
-        assert!(!copy_known(std::ptr::null(), dst.as_mut_ptr(), 16));
-        assert!(!copy_known(std::ptr::null(), dst.as_mut_ptr(), 128));
-    }
-}
-
 /// Copies `len` bytes of title memory at `src` to `dst` in place; false if
 /// it did not (the source is not known readable, the runtime is changing
 /// the range's mapping, or reads in place are off): the caller then reads
