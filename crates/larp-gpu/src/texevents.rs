@@ -988,6 +988,7 @@ fn send_late(late: &Arc<Late>) {
                 // they parallelize streaming bursts without preempting title/recording
                 // threads on saturated 6C/12T hosts.
                 if i == 0 {
+                    crate::host::set_thread_priority(1);
                     crate::host::frame_thread();
                 }
                 let (lock, ready) = &*shared;

@@ -896,6 +896,7 @@ fn workers() -> &'static Workers {
         let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
+                crate::host::set_thread_priority(1);
                 crate::host::frame_thread();
                 let workers = WORKERS.get().expect("made above");
                 loop {
