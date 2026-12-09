@@ -449,12 +449,19 @@ impl Shader {
     /// then requires waves of 32 and declares half the console's threads, in one row (a
     /// width that is a multiple of the wave size, so the host fills its waves). A group of
     /// several console waves gets one dword of group memory, from which its host waves take
-    /// their console wave's number behind a group barrier of `mode` in the entry block.
+    /// their console wave's number behind a group barrier of `mode` in the entry block, and
+    /// can have no other group memory. A group of one console wave may have it: that group is
+    /// one host wave, which holds all of the wave's lanes.
     pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
         let threads = self.threads.map(|t| t.iter().product::<u32>());
+        let no_memory = self.lds_dwords == 0 && self.lds.is_none();
         let group = match (threads, self.wave_size, self.mesh) {
-            (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
-            _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
+            (Some(g), Some(64), None) if g % 64 == 0 && (no_memory || g == 64) => g,
+            _ => {
+                return Err(
+                    "lane pairs: not a compute program of whole 64-lane waves, with group memory only in one wave",
+                );
+            }
         };
         let counter = if group > 64 {
             self.lds_dwords = 1;

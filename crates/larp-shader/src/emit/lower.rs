@@ -1444,6 +1444,25 @@ pub(super) fn take_live_quads() -> [u32; 2] {
     LIVE_QUADS.take()
 }
 
+thread_local! {
+    /// [`take_loop_barriers`].
+    static LOOP_BARRIERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the last lowering on this thread ran a console wave as two host waves and put a group
+/// barrier in the test of a loop each lane leaves on its own ([`own_loop_tests`]): one before an
+/// LDS access, one of an exchange between the halves (a lane mask, a lane read, a total over the
+/// wave), or a meeting. The call forgets it. The group's threads pass such a barrier a different
+/// number of times, and then the group's barriers no longer line up. One host wave reads the
+/// other's exchange dwords before they are written, or it waits at a barrier the other never
+/// reaches.
+///
+/// The lowering does not see whether the lanes in fact leave a loop in the same round, so a loop
+/// that every lane leaves together counts too.
+pub(super) fn take_loop_barriers() -> bool {
+    LOOP_BARRIERS.take()
+}
+
 fn need(block: usize) {
     NEEDS.with_borrow_mut(|n| {
         if !n.contains(&block) {
@@ -4118,6 +4137,14 @@ impl<'a> Lower<'a> {
         }
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
+        }
+        // (a console wave as two host waves that meet in the test of a loop each lane leaves on
+        // its own: [`take_loop_barriers`])
+        if self.halves.is_some()
+            && let Some(tests) = own_loop_tests(self.x.st)
+            && self.meets.iter().any(|&b| tests.get(b) == Some(&true))
+        {
+            LOOP_BARRIERS.set(true);
         }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;

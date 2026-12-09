@@ -22,9 +22,16 @@
 //!   and the values joined after it are joined once per lane.
 //! - The wave operations are the 64-lane wave's: see [`Pairing::wave_op`].
 //!
+//! Group memory is carried only for a group of one console wave (no `counter`): the wave's
+//! host wave is the whole group, so each lane's own accesses are done once per lane of the
+//! thread, at the lane's own address, in the order the console's instructions come, and a
+//! barrier has no thread to wait for. It stays as a fence of the memory it named, without the
+//! group sync. A group of several console waves shares its memory between host waves that
+//! would meet at no barrier: refused.
+//!
 //! Anything else (a wave operation inside a per-lane region, a lane ending the program inside
-//! one, group memory, a barrier) is refused with its reason, and the program keeps its other
-//! forms.
+//! one, group memory of several waves, a barrier there) is refused with its reason, and the
+//! program keeps its other forms.
 
 use std::collections::{HashMap, HashSet};
 
@@ -61,6 +68,7 @@ const ENTERED: Why = "lane pairs: a per-lane branch entered from elsewhere";
 const JOINED: Why = "lane pairs: a per-lane branch joining other paths";
 const LOOPS: Why = "lane pairs: a per-lane loop";
 const MEMORY: Why = "lane pairs: thread-group memory";
+const BARRIER_MODE: Why = "lane pairs: a group barrier that is no fence of memory either";
 const BALLOT_USE: Why = "lane pairs: a ballot read other than by its dwords";
 const REDUCTION: Why = "lane pairs: a wave reduction the pairing does not combine";
 const MALFORMED: Why = "lane pairs: the paired module is not well formed";
@@ -176,10 +184,17 @@ impl Module {
     /// consecutive thread indices, so the waves count themselves: every thread zeroes the
     /// dword, the group meets, each wave's first lane adds 64 and the wave takes what it
     /// found. In the entry block, which every thread runs.
+    ///
+    /// With a counter the module may hold no other group memory and no barrier. Without one
+    /// the group is a single host wave, and its group memory and barriers are carried (see the
+    /// module notes).
     pub fn pair_lanes(&mut self, counter: Option<(V, u32, u32)>) -> Result<(), Why> {
         // (no group memory but the counter's)
         let own = counter.map(|c| c.0);
-        if (0..self.globals.len()).any(|g| self.globals[g].init.is_none() && own != Some(V::Global(g as u32))) {
+        let one_wave = counter.is_none();
+        if one_wave {
+            self.barriers_as_fences()?;
+        } else if self.holds_group_memory_besides(own) {
             return Err(MEMORY);
         }
         let (rpo, preds, _) = self.analyze();
@@ -294,7 +309,9 @@ impl Module {
         for &b in &rpo {
             for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
                 let inst = &self.insts[i as usize];
-                if matches!(inst.op, Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..)) {
+                if !one_wave
+                    && matches!(inst.op, Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..))
+                {
                     return Err(MEMORY);
                 }
                 let Some(code) = self.dx_code(i) else { continue };
@@ -306,7 +323,7 @@ impl Module {
                     return Err(NOT_KNOWN);
                 }
                 match code {
-                    BARRIER => return Err(MEMORY),
+                    BARRIER if !one_wave => return Err(MEMORY),
                     THREAD_ID | THREAD_ID_IN_GROUP | WAVE_IS_FIRST_LANE | WAVE_LANE_COUNT | WAVE_ALL_EQUAL | QUAD_READ_AT
                     | QUAD_OP | WAVE_ALL_BIT_COUNT | WAVE_PREFIX_BIT_COUNT => return Err(NOT_KNOWN),
                     WAVE_ANY | WAVE_ALL | WAVE_BALLOT | WAVE_READ_AT | WAVE_READ_FIRST | WAVE_ACTIVE_OP | WAVE_ACTIVE_BIT
@@ -441,6 +458,41 @@ impl Module {
             p.m.insts[i as usize].op = op;
         }
         self.well_formed()
+    }
+
+    /// Whether the module declares group memory other than `own` (a global with no initial
+    /// value).
+    fn holds_group_memory_besides(&self, own: Option<V>) -> bool {
+        (0..self.globals.len())
+            .any(|g| self.globals[g].init.is_none() && own != Some(V::Global(g as u32)))
+    }
+
+    /// Every group barrier of the module as the fence it names, without the wait for the
+    /// group's threads (bit 0 of the mode): the group is one host wave, whose lanes run each
+    /// instruction together, and a wait inside a branch only some lanes take is undefined on
+    /// the host. The fence keeps what it ordered (group memory, UAV writes) for the compiler. A
+    /// barrier with no fence in it, or whose mode is not a constant, is refused.
+    fn barriers_as_fences(&mut self) -> Result<(), Why> {
+        const SYNC: u64 = 1;
+        let barriers: Vec<u32> = (0..self.insts.len() as u32)
+            .filter(|&i| self.dx_code(i) == Some(BARRIER))
+            .collect();
+        for i in barriers {
+            let Op::Call(f, args) = self.insts[i as usize].op.clone() else {
+                unreachable!()
+            };
+            let mode = args
+                .get(1)
+                .and_then(|&m| self.int_value(m))
+                .ok_or(BARRIER_MODE)?;
+            let fence = mode as u64 & !SYNC;
+            if fence == 0 {
+                return Err(BARRIER_MODE);
+            }
+            let mode = self.i32(fence as u32);
+            self.insts[i as usize].op = Op::Call(f, vec![args[0], mode]);
+        }
+        Ok(())
     }
 
     /// The declaration of `dx.op.<name>` returning `ret` for `params` after the code.
@@ -678,6 +730,11 @@ impl Pairing<'_> {
         if let (Some(WAVE_LANE_INDEX | FLAT_THREAD_ID), _) = (code, &inst.op) {
             return Ok(()); // named before (`map`)
         }
+        if code == Some(BARRIER) {
+            // (one fence for the wave, whatever lane asks)
+            out.push(i);
+            return Ok(());
+        }
         if let Op::Extract(V::Inst(agg), k) = inst.op
             && let Some(&halves) = self.ballots.get(&agg)
         {
@@ -825,5 +882,104 @@ impl Pairing<'_> {
             _ => return Err(NOT_KNOWN),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::shader::Shader;
+
+    const BOTH: u32 = 1 | 8;
+
+    /// A compute shader of `group` console threads whose entry block writes its lane's number
+    /// to its own dword of group memory, meets the group with a barrier of `mode` and reads
+    /// the dword of the lane after it.
+    fn through_group_memory(group: u32, mode: u32) -> Shader {
+        let mut s = Shader::new(false);
+        s.threads = Some([group, 1, 1]);
+        s.wave_size = Some(64);
+        s.lds_dwords = 128;
+        let (b, i32t, void) = (s.entry, s.t.i32, s.t.void);
+        let lane = s.op(b, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let lds = s.lds();
+        let mine = s.m.element(b, lds, lane);
+        s.m.store(b, mine, lane);
+        let mode = s.m.i32(mode);
+        s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        let one = s.m.i32(1);
+        let next = s.m.bin(b, Bin::Add, lane, one);
+        let theirs = s.m.element(b, lds, next);
+        s.m.load(b, theirs);
+        s.m.terminate(b, Term::Ret);
+        s
+    }
+
+    fn entry_ops(s: &Shader) -> Vec<&Op> {
+        s.m.blocks[s.entry]
+            .body
+            .iter()
+            .map(|&i| &s.m.insts[i as usize].op)
+            .collect()
+    }
+
+    fn barrier_modes(s: &Shader) -> Vec<Option<i64>> {
+        let barriers = s.m.blocks[s.entry]
+            .body
+            .iter()
+            .filter(|&&i| s.m.dx_code(i) == Some(BARRIER));
+        barriers
+            .map(|&i| match &s.m.insts[i as usize].op {
+                Op::Call(_, args) => s.m.int_value(args[1]),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_group_of_one_console_wave_keeps_its_group_memory_for_each_lane_of_the_pair() {
+        let mut s = through_group_memory(64, BOTH);
+        s.pair_lanes(BOTH)
+            .expect("one console wave with group memory pairs");
+        assert_eq!(s.threads, Some([32, 1, 1]));
+        assert_eq!(s.wave_size, Some(32));
+        let stores: Vec<&Op> = entry_ops(&s)
+            .into_iter()
+            .filter(|op| matches!(op, Op::Store(..)))
+            .collect();
+        assert_eq!(stores.len(), 2, "one store for each lane of the pair");
+        let [Op::Store(a, _), Op::Store(b, _)] = stores[..] else {
+            unreachable!()
+        };
+        assert_ne!(a, b, "each lane at its own address");
+        let loads = entry_ops(&s)
+            .into_iter()
+            .filter(|op| matches!(op, Op::Load(..)))
+            .count();
+        assert_eq!(loads, 2, "each lane reads its own address");
+    }
+
+    #[test]
+    fn the_barriers_of_a_group_of_one_console_wave_are_fences_without_the_wait() {
+        let mut s = through_group_memory(64, BOTH);
+        s.pair_lanes(BOTH).expect("pairs");
+        assert_eq!(
+            barrier_modes(&s),
+            vec![Some(8)],
+            "one fence, the sync bit gone"
+        );
+    }
+
+    #[test]
+    fn a_barrier_that_fences_nothing_is_refused() {
+        let mut s = through_group_memory(64, 1);
+        assert_eq!(s.pair_lanes(BOTH), Err(BARRIER_MODE));
+    }
+
+    #[test]
+    fn group_memory_in_a_group_of_several_console_waves_is_refused() {
+        let mut s = through_group_memory(128, BOTH);
+        assert!(s.pair_lanes(BOTH).is_err());
+        assert_eq!(s.threads, Some([128, 1, 1]), "the shader is left as it was");
     }
 }
