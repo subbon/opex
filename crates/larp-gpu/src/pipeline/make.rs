@@ -2281,6 +2281,7 @@ fn workers() -> bool {
                         };
                         let asked = Instant::now();
                         let Some(p) = next(i, steady, in_play) else {
+                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
                         };
@@ -2956,6 +2957,7 @@ mod tests {
             hash: name.to_owned(),
             container: Default::default(),
             translated: OnceLock::new(),
+            lists: OnceLock::new(),
             quad: OnceLock::new(),
         })
     }
@@ -3008,6 +3010,23 @@ mod tests {
         queue.push(&b, QUEUED);
         a.queue_state.store(MAKING, Ordering::Relaxed);
         assert_eq!(drained(&mut queue), ["b"]);
+    }
+
+    #[test]
+    fn retiring_worker_releases_only_its_compiling_shaders() {
+        let mut queue = Queue::new();
+        let [a, b] = [pending("pixel", "a"), pending("pixel", "b")];
+        queue.push(&a, QUEUED);
+        queue.push(&b, QUEUED);
+        queue.pop(2).unwrap();
+        queue.pop(3).unwrap();
+        assert_eq!(queue.compiling.len(), 2);
+
+        queue.done(2);
+        assert_eq!(queue.compiling, vec![(3, b.stage_keys().next().unwrap())]);
+        queue.done(3);
+        assert!(queue.compiling.is_empty());
+        assert_eq!(queue.started.len(), 2);
     }
 
     #[test]

@@ -2668,6 +2668,8 @@ impl State {
     pub(crate) fn clear_for_recycle(&mut self) {
         self.clear();
         self.recycled_clean = true;
+    }
+
     /// Flushes buffered COM holds into `list`'s deferred holds under one lock
     /// before `list` is checked for `untouched()` or closed.
     pub(crate) fn flush_kept(&mut self, list: &HostList) {
@@ -6827,11 +6829,6 @@ impl State {
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
                 Some(Constants::At(buffer, offset, _) | Constants::Copied(buffer, offset)) => {
-                    let index = self.single(heap_key, host)?;
-                    // (With the room a constant buffer view of them had:
-                    // each source holds them on 256 bytes.)
-                    host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
-                Some(Constants::At(buffer, offset)) => {
                     let (index, made) = self.const_at_slot(heap_key, host, &buffer, offset, size)?;
                     if made {
                         count(constant_made_kind);
