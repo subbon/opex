@@ -959,6 +959,7 @@ pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> boo
 }
 
 fn map() -> std::sync::RwLockWriteGuard<'static, Option<BTreeMap<u64, Structure>>> {
+    bump_heap_structures_gen();
     MAP.write().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1185,6 +1186,7 @@ fn ended(at: u64, gone: Option<Structure>) {
     // The heap slots that show it keep it until the title writes them again.
     if let Some(old) = heap_slots().as_mut().and_then(|s| s.built.remove(&at)) {
         crate::host::retire(old);
+        bump_heap_structures_gen();
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -1742,6 +1744,15 @@ struct Slots {
 unsafe impl Send for Slots {}
 
 static HEAP_SLOTS: Mutex<Option<Slots>> = Mutex::new(None);
+/// Monotonic generation bumped whenever `HEAP_SLOTS` or top-level `MAP` entries
+/// change, allowing [`heap_structures_cached`] to skip per-dispatch `Vec`
+/// allocations and lock churn on repeat dispatches within one command list.
+static HEAP_STRUCTURES_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn bump_heap_structures_gen() {
+    HEAP_STRUCTURES_GEN.fetch_add(1, Ordering::Release);
+}
 
 fn heap_slots() -> std::sync::MutexGuard<'static, Option<Slots>> {
     HEAP_SLOTS.lock().unwrap_or_else(|e| e.into_inner())
@@ -1794,6 +1805,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     if let Some((_, Some(old))) = s.by_handle.insert(handle, (title, Some(shown))) {
         crate::host::retire(old);
     }
+    bump_heap_structures_gen();
     Some(resource)
 }
 
@@ -1828,6 +1840,7 @@ fn shown_built(
                     crate::host::retire(old);
                 }
             }
+            bump_heap_structures_gen();
             return;
         }
     }
@@ -1855,6 +1868,7 @@ impl Drop for Remake {
             if let Some(old) = s.built.insert(self.dest, shown) {
                 crate::host::retire(old);
             }
+            bump_heap_structures_gen();
             s.by_handle
                 .iter()
                 .filter(|(_, (title, now))| *title == self.dest && now.as_ref().is_none_or(|n| n.gpu != gpu))
@@ -1873,6 +1887,7 @@ impl Drop for Remake {
                         crate::host::retire(old);
                     }
                 }
+                bump_heap_structures_gen();
             }
         }
         for handle in now {
@@ -1886,6 +1901,34 @@ impl Drop for Remake {
 /// made, and the list keeps what every slot shows and the structure at its title address now
 /// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
 /// dispatch is dropped (counted for `hash`).
+/// Returns `true` when `cached` holds `(list_id, epoch)` matching the current
+/// generation without an uninitialized `0` sentinel match.
+#[inline]
+fn heap_structures_cache_hit(cached: (u64, u64), list_id: u64, epoch: u64) -> bool {
+    epoch != 0 && cached.0 == list_id && cached.1 == epoch
+}
+
+/// Fast cached entry point for [`heap_structures`]: skips the four temporary
+/// `Vec` allocations and `heap_slots()`/`map_read()` walks when `list` has
+/// already retained every active heap structure at the current
+/// [`HEAP_STRUCTURES_GEN`] epoch. Samples `epoch` before scanning so concurrent
+/// mutations force the next dispatch to refresh rather than caching a newer epoch.
+pub(crate) fn heap_structures_cached(list: &HostList, hash: &str, cached: &mut (u64, u64)) -> bool {
+    let id = list.id();
+    let epoch = HEAP_STRUCTURES_GEN.load(Ordering::Acquire);
+    if heap_structures_cache_hit(*cached, id, epoch) && made().is_some() {
+        H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    if heap_structures(list, hash) {
+        *cached = (id, epoch);
+        true
+    } else {
+        *cached = (0, 0);
+        false
+    }
+}
+
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     if made().is_none() {
         count(hash, P_DROPPED);
@@ -5288,5 +5331,63 @@ mod live_parts_tests {
         assert!(COUNTS_BYTES >= u64::from(COUNT_DWORDS) * 4);
         assert!(COUNTS_BYTES >= 34000 + u64::from(POSITION_COUNTS) * 4);
         assert_eq!(POSITION_COUNTS_AT * 4, 34000);
+    }
+
+    #[test]
+    fn heap_structures_cached_tracks_list_id_and_generation_epochs() {
+        use super::{HEAP_STRUCTURES_GEN, Ordering, bump_heap_structures_gen, heap_structures_cache_hit};
+
+        // Uninitialized `(0, 0)` cache and `epoch == 0` must never report a hit.
+        assert!(!heap_structures_cache_hit((0, 0), 0, 0));
+        assert!(!heap_structures_cache_hit((0, 0), 42, 0));
+
+        let g0 = HEAP_STRUCTURES_GEN.load(Ordering::Acquire);
+        assert_ne!(g0, 0);
+        let cached = (42, g0);
+        assert!(heap_structures_cache_hit(cached, 42, g0));
+        assert!(!heap_structures_cache_hit(cached, 43, g0), "list_id change must miss");
+
+        bump_heap_structures_gen();
+        let g1 = HEAP_STRUCTURES_GEN.load(Ordering::Acquire);
+        assert!(g1 > g0);
+        assert!(!heap_structures_cache_hit(cached, 42, g1), "epoch bump must miss");
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: compares uncached heap_structures vs heap_structures_cached in release"]
+    fn bench_heap_structures_cached() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        use super::{READY, heap_structures, heap_structures_cached, host, make_ready};
+
+        const DISPATCHES: usize = 20_000;
+        let ready = READY.get_or_init(make_ready);
+        assert!(ready.is_some(), "requires D3D12 raytracing tier 1.1+ device");
+        let list = host().expect("D3D12 device").new_list().expect("host list");
+
+        let t0 = Instant::now();
+        let mut ok_base = true;
+        for _ in 0..DISPATCHES {
+            ok_base &= heap_structures(&list, "bench");
+        }
+        let base_dt = t0.elapsed();
+        black_box(ok_base);
+
+        let mut cached = (0u64, 0u64);
+        let t1 = Instant::now();
+        let mut ok_cached = true;
+        for _ in 0..DISPATCHES {
+            ok_cached &= heap_structures_cached(&list, "bench", &mut cached);
+        }
+        let cached_dt = t1.elapsed();
+        black_box((ok_cached, cached));
+
+        eprintln!(
+            "heap_structures benchmark ({DISPATCHES} dispatches): uncached={:.2} us ({:.1} ns/dispatch) | cached={:.2} us ({:.1} ns/dispatch)",
+            base_dt.as_secs_f64() * 1e6,
+            base_dt.as_secs_f64() * 1e9 / DISPATCHES as f64,
+            cached_dt.as_secs_f64() * 1e6,
+            cached_dt.as_secs_f64() * 1e9 / DISPATCHES as f64,
+        );
     }
 }
