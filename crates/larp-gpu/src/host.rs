@@ -19130,12 +19130,6 @@ mod lazy_touch_and_submit_tests {
 
 #[cfg(test)]
 pub(crate) mod wait_test_support;
-/// The frame meter's methods ([`Meter`]).
-mod meter;
-/// `LARP_CARD_WAIT=report|1` (cnf-extras): timed, sliced card waits with a removed-device check and a bound.
-mod cardwait;
-/// `LARP_COPY_SCATTER`: the fed heap's copies as dispatches.
-pub(crate) mod scatter;
 /// The grey stand-in for 2D texture views not made yet (larpcity #1818).
 mod neutral;
 pub(crate) use neutral::make_neutral_texture;
