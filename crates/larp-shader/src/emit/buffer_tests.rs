@@ -699,6 +699,62 @@ mod gpu {
         assert!(ran > 0, "no SM 6.6 device");
     }
 
+    #[test]
+    fn fused_half_multiply_add_rounds_once() {
+        // Two independent lanes per row. Each expected result is rounded
+        // directly from the exact product plus addend, with both MODE settings.
+        let cases: [([u32; 3], u32, u32); 8] = [
+            ([0x3802_3e00, 0x4100_3c01, 0x0001_8001], 0x3d03_3e01, 0x3d02_3e01),
+            ([0x2014_be00, 0x2bd9_3c01, 0x3c00_0001], 0x3c01_be01, 0x3c00_be01),
+            ([0x0001_4450, 0x3800_40e0, 0x0001_8002], 0x0002_4941, 0x0001_4941),
+            ([0x7bff_3e00, 0x3c01_3c01, 0], 0x7c00_3e02, 0x7bff_3e01),
+            ([0x7c00_8000, 0xbc00_3c00, 0x0000_8000], 0xfc00_8000, 0xfc00_8000),
+            ([0x0001_3c00, 0x0001_3c00, 0xbc00_8001], 0xbc00_3c00, 0xbbff_3bff),
+            ([0x3c00_3c00, 0x3c00_3c00, 0xbc00_0000], 0x0000_3c00, 0x0000_3c00),
+            ([0x7c00_7c00, 0x0000_3c00, 0x3c00_fc00], 0x7e00_7e00, 0x7e00_7e00),
+        ];
+        let sources = u32::from(vgpr(1)) | (u32::from(vgpr(2)) << 9) | (u32::from(vgpr(3)) << 18);
+        let fma = [(0x35 << 26) | (0x34b << 16), sources];
+        let fmac = [(0x36 << 25) | (2 << 9) | u32::from(vgpr(1))];
+        // op_sel_hi selects the upper half of all three packed operands.
+        let packed = [(0x33 << 26) | (0x0e << 16) | (1 << 14), sources | (3 << 27)];
+        for mode in [0, 3] {
+            let inputs: Vec<_> = cases
+                .iter()
+                .flat_map(|&([a, b, c], nearest, trunc)| {
+                    let pair = [a, b, c, if mode == 0 { nearest } else { trunc }];
+                    [pair, pair.map(|v| v.rotate_left(16))]
+                })
+                .collect();
+            for wave64 in [false, true] {
+                for (name, op, both) in [
+                    ("v_fma_f16", fma.as_slice(), false),
+                    ("v_fmac_f16", fmac.as_slice(), false),
+                    ("v_pk_fma_f16", packed.as_slice(), true),
+                ] {
+                    // s_round_mode sets MODE[3:2]. v0 holds the accumulator
+                    // and the upper half that a scalar operation must preserve.
+                    let mut body = vec![0xbfa4_0000 | (mode << 2), vop1(1, 0, vgpr(3))];
+                    body.extend_from_slice(op);
+                    let shader = build_cs_with(&body, false, [1, 1, 1], wave64, false);
+                    run_cases(&shader, &inputs, |backend, [a, b, c, want], got| {
+                        let want = if both { want } else { (c & 0xffff_0000) | (want & 0xffff) };
+                        for shift in [0, 16] {
+                            let actual = (got >> shift) as u16;
+                            let expected = (want >> shift) as u16;
+                            let matches = actual == expected
+                                || (expected == 0x7e00 && actual & 0x7fff > 0x7c00);
+                            assert!(
+                                matches,
+                                "{backend} {name} wave64={wave64} mode={mode} {a:08x} * {b:08x} + {c:08x}: {got:08x}, expected {want:08x}"
+                            );
+                        }
+                    });
+                }
+            }
+        }
+    }
+
     /// Codes of the normalized formats sampled below: every code of up to
     /// 10 bits; for 16 bits a stride, the RX 6700 XT's division misses
     /// (257, 261, ...) and the ends.
@@ -2091,15 +2147,16 @@ mod gpu {
     #[test]
     fn native_fp16_keeps_f32_multiply_add_rounding() {
         // 1.5 x (1 + 2^-10) - 2^-24 lies below a half-precision midpoint.
-        // FP32 rounds it to the midpoint, so the second round picks 0x3e02.
+        // Single rounding via `fused_half_sum` rounds it once to 0x3e01 under
+        // both the widened path and the native FP16 opt-in (#4489 + #3600).
         let input = [[0x3e00_3e00, 0x3c01_3c01, 0x8001_8001, 0]];
         let programs: [(&[u32], u32); 3] = [
             // v_mov_b32 v0, v3; v_fmac_f16 v0, v1, v2
-            (&[vop1(1, 0, vgpr(3)), vop2(0x36, 0, 2, vgpr(1))], 0x8001_3e02),
+            (&[vop1(1, 0, vgpr(3)), vop2(0x36, 0, 2, vgpr(1))], 0x8001_3e01),
             // v_fma_f16 v0, v1, v2, v3
-            (&[0xd74b_0000, 0x040e_0501], 0x0000_3e02),
+            (&[0xd74b_0000, 0x040e_0501], 0x0000_3e01),
             // v_pk_fma_f16 v0, v1, v2, v3 op_sel_hi:[1,1,1]
-            (&[0xcc0e_4000, 0x1c0e_0501], 0x3e02_3e02),
+            (&[0xcc0e_4000, 0x1c0e_0501], 0x3e01_3e01),
         ];
         for (body, expected) in programs {
             let shader = build_native_fp16_cs(body);

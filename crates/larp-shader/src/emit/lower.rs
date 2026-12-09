@@ -5423,6 +5423,37 @@ impl<'a> Lower<'a> {
         false
     }
 
+    /// Multiply two half inputs and add a third without losing the side of a half
+    /// rounding boundary. The product is exact in f32 (at most 22 significant
+    /// bits). TwoSum recovers the signed error of adding the two f32 terms.
+    fn fused_half_sum(&mut self, a: V, b: V, addend: V) -> V {
+        let c = self.cur;
+        let product = self.s.m.bin(c, Bin::Mul, a, b);
+        let sum = self.fmad(a, b, addend);
+        let addend_part = self.s.m.bin(c, Bin::Sub, sum, product);
+        let product_part = self.s.m.bin(c, Bin::Sub, sum, addend_part);
+        let product_error = self.s.m.bin(c, Bin::Sub, product, product_part);
+        let addend_error = self.s.m.bin(c, Bin::Sub, addend, addend_part);
+        let error = self.s.m.bin(c, Bin::Add, product_error, addend_error);
+
+        // Round to odd before narrowing. For an inexact sum, set its low bit
+        // on the side toward the exact value. An already odd sum stays put.
+        let bits = self.as_int(sum);
+        let error_bits = self.as_int(error);
+        let signs = self.s.m.bin(c, Bin::Xor, bits, error_bits);
+        let shift = self.s.m.i32(31);
+        let down = self.s.m.bin(c, Bin::AShr, signs, shift);
+        let towards = self.s.m.bin(c, Bin::Add, bits, down);
+        let one = self.s.m.i32(1);
+        let odd = self.s.m.bin(c, Bin::Or, towards, one);
+        let magnitude = self.unary(6, error);
+        let zero = self.s.m.f32(0);
+        // Ordered comparison also preserves the original result for infinities and NaNs.
+        let inexact = self.s.m.cmp(c, pred::OGT, magnitude, zero);
+        let result = self.s.m.select(c, inexact, odd, bits);
+        self.as_float(result)
+    }
+
     /// `r`, the host's quotient `1 / a` (within a few ULP), moved to the reciprocal rounded
     /// to nearest. With `a = ma * 2^i` and `r = mr * 2^j` (24-bit mantissas, the hidden bit
     /// set), `ma * mr` is near 2^46 or 2^47, both multiples of 2^32, so its low 32 bits
@@ -5484,9 +5515,8 @@ impl<'a> Lower<'a> {
     /// `f` narrowed to an f16 in the low bits as the console's 16-bit float results are:
     /// rounded as MODE's field for them says at this point ([`round16`]), toward zero
     /// where the program set that (the title does around its 16-bit interpolation), else
-    /// to nearest even ([`Self::f16_bits`]). (`f` is an f32 result of halves here;
-    /// rounding it again to 16 bits gives the rounding of the exact result, 24 bits being
-    /// more than twice 11 and two.)
+    /// to nearest even ([`Self::f16_bits`]). Fused half results preserve the side of
+    /// rounding boundaries in their f32 intermediate (see [`Self::fused_half_sum`]).
     // shortcut: rounding toward +-infinity, or a mode not known at this point (paths that
     // set it differently join, or a write of a register), rounds to nearest even; the
     // title has neither.
@@ -12253,9 +12283,8 @@ impl<'a> Lower<'a> {
                 self.half_fsrc(inst, 2)?
             };
             let r = match name {
-                // shortcut: fused f16 multiply-adds as FMad in f32 (the
-                // product is exact; the sum rounds twice).
-                "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16" => self.fmad(a, b, acc),
+                "v_fma_f16" | "v_fmac_f16" => self.fused_half_sum(a, b, acc),
+                "v_mad_f16" | "v_mac_f16" => self.fmad(a, b, acc),
                 "v_max3_f16" => {
                     let t = self.max_min(true, a, b);
                     self.max_min(true, t, acc)
@@ -12544,8 +12573,7 @@ impl<'a> Lower<'a> {
                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
                     "min_f16" => self.max_min(false, xs[0], xs[1]),
                     "max_f16" => self.max_min(true, xs[0], xs[1]),
-                    // shortcut: FMad in f32, as v_fma_f16.
-                    _ => self.fmad(xs[0], xs[1], xs[2]),
+                    _ => self.fused_half_sum(xs[0], xs[1], xs[2]),
                 };
                 if v.clamp {
                     f = self.unary(7, f);
