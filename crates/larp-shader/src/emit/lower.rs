@@ -13926,6 +13926,72 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+            // A point sampler of the console with its truncation bit clear (word 0, bit 27)
+            // rounds the scaled coordinate to nearest-even on a 1/64 grid of a texel, then
+            // drops the fraction (Mesa's RADV reads the bit so, commit 58f25098); the host's
+            // (D3D's) truncates. So a coordinate up to 1/128 of a texel below an edge reads
+            // the texel after the edge there and the one before it here, and on NVIDIA so does
+            // u = n * (1 / w) a few ULPs above an edge: the title's shadow min/max mips read
+            // their 2x2 blocks at such corners (`CS_MinMaxGenerateMipMaps`), and the sun
+            // shadow's tile classifier, reading blocks one texel off, called 16x16 tiles of
+            // lit ground shadowed. So the coordinates move up by half that grid step, 1/128 of
+            // a texel of the level the host reads: rounding, then truncating. A coordinate
+            // further than that below an edge reads what it read before. Unnormalised
+            // coordinates, implicit levels, gathers, and samplers from the heap or chosen by
+            // control flow still truncate.
+            if op == 62
+                && !*unorm
+                && kind != 5
+                && let Source::Constant(w) = ss
+                && let [w0, w1, w2, w3, ..] = w[..]
+                && point_rounds(w0, w2)
+            {
+                let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+                let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                let zero = self.s.m.i32(0);
+                let sampler = super::StaticSampler::from_words([w0, w1, w2, w3]);
+                // The level the host's sampler reads: the named one (0 for `_lz`) plus the
+                // sampler's bias, within the sampler's levels, rounded half up (D3D's point mip
+                // filter), within the view's. It is level 0, with nothing to compute, when the
+                // sampler's levels are 0 to 0 (as without a mip filter) or for `_lz` with no
+                // bias up and no least level above 0.
+                let named_level = name == "image_sample_l";
+                let mip = if sampler.max_lod == 0.0 && sampler.min_lod == 0.0
+                    || !named_level && sampler.mip_lod_bias <= 0.0 && sampler.min_lod == 0.0
+                {
+                    zero
+                } else {
+                    let bias = self.s.m.f32(sampler.mip_lod_bias.to_bits());
+                    let biased = if named_level {
+                        let lod = addr_packed(self, coord_base, coords)?;
+                        let lod = to_float(self, lod);
+                        self.s.m.bin(c, Bin::Add, lod, bias)
+                    } else {
+                        bias
+                    };
+                    let hi = self.s.m.f32(sampler.max_lod.to_bits());
+                    let lo = self.s.m.f32(sampler.min_lod.to_bits());
+                    let lod = self.binary(36, biased, hi); // min
+                    let lod = self.binary(35, lod, lo); // max
+                    let half = self.s.m.f32(0.5f32.to_bits());
+                    let lod = self.s.m.bin(c, Bin::Add, lod, half);
+                    // The sampler's bounds are nonnegative, so conversion floors the level.
+                    let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
+                    let base = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, zero]);
+                    let levels = self.s.m.extract(c, base, 3);
+                    let one = self.s.m.i32(1);
+                    let last = self.s.m.bin(c, Bin::Sub, levels, one);
+                    self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[mip, last]) // UMin
+                };
+                let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+                let step = self.s.m.f32((1.0f32 / 128.0).to_bits());
+                for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
+                    let n = self.s.m.extract(c, d, k as u32);
+                    let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+                    let by = self.s.m.bin(c, Bin::SDiv, step, n);
+                    *slot = self.s.m.bin(c, Bin::Add, *slot, by);
+                }
+            }
             let mut args = vec![h, sh];
             args.extend(&cs);
             let clamp = if has_cl {
@@ -16152,6 +16218,15 @@ mod rne_tests {
     }
 }
 
+/// Whether the console's immediate sampler with words 0 and 2 (`SQ_IMG_SAMP_WORD0-3`) takes a
+/// point sample by rounding its scaled coordinate, from one level: its truncation bit (word 0,
+/// bit 27) clear, point magnification and minification (word 2, bits 20-23), and a point mip
+/// filter or none (word 2, bits 26-27): a linear one blends two levels, and the move is sized
+/// for one.
+fn point_rounds(word0: u32, word2: u32) -> bool {
+    word0 & (1 << 27) == 0 && word2 >> 20 & 0xF == 0 && word2 >> 26 & 3 <= 1
+}
+
 /// [`Lower::rcp_rounded`] on bits: `r` (near `1 / a`) moved to the rounded reciprocal.
 #[cfg(test)]
 fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
@@ -16311,7 +16386,15 @@ mod int_image_load_tests {
         lower_image_load_cs_for_wave(load, body, false)
     }
 
+    fn lower_image_cs_with(prelude: &[u32], image: [u32; 2], body: &[u32]) -> super::Lowered {
+        lower_image_cs_for_wave(prelude, image, body, false)
+    }
+
     fn lower_image_load_cs_for_wave(load: [u32; 2], body: &[u32], wave64: bool) -> super::Lowered {
+        lower_image_cs_for_wave(&[], load, body, wave64)
+    }
+
+    fn lower_image_cs_for_wave(prelude: &[u32], image: [u32; 2], body: &[u32], wave64: bool) -> super::Lowered {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -16321,7 +16404,8 @@ mod int_image_load_tests {
         for i in 0..4u8 {
             words.push(vop1(0x001, i + 1, i as u16));
         }
-        words.extend_from_slice(&load);
+        words.extend_from_slice(prelude);
+        words.extend_from_slice(&image);
         words.extend_from_slice(body);
         words.extend_from_slice(&buffer_store_dword(0, 8, 0));
         words.push(S_ENDPGM);
@@ -16410,6 +16494,36 @@ mod int_image_load_tests {
         let lowered = lower_image_load_cs_with(image_load_2d(5, 1, 16, 1), &[vop1(0x006, 0, 256 + 5)]);
         super::TEST_USER_ZERO.set(None);
         (lowered.user_data, lowered.dxil)
+    }
+
+    /// An `image_sample_lz` (2D) through an immediate sampler is lowered with one division per
+    /// spatial coordinate (the move toward the texel after an edge) only when the sampler rounds
+    /// its point samples, so on any host, without a GPU.
+    #[test]
+    fn only_rounding_point_samplers_move_both_coordinates() {
+        let divisions = |word0, word2| {
+            let mut sampler = Vec::new();
+            for (reg, word) in [(24, word0), (25, 0), (26, word2), (27, 0)] {
+                sampler.extend([s_mov_b32(reg, 0xFF), word]);
+            }
+            // image_sample_lz v5, v[1:2], s[16:23], s[24:27] dmask:0x1
+            let sample = [0x3C << 26 | 0x27 << 18 | 1 << 8 | 1 << 3, 6 << 21 | 4 << 16 | 5 << 8 | 1];
+            let lowered = lower_image_cs_with(&sampler, sample, &[vop1(0x001, 0, 256 + 5)]);
+            let mut count = 0;
+            dxil_records(&lowered.dxil, |block, code, operands| {
+                // LLVM function block, BINOP record, fdiv of a spatial coordinate.
+                if block == Some(12) && code == 2 && operands.get(2) == Some(&4) {
+                    count += 1;
+                }
+            });
+            count
+        };
+        let clamp = 2 | 2 << 3 | 2 << 6;
+        assert_eq!(divisions(clamp, 0), 2);
+        assert_eq!(divisions(clamp | 1 << 27, 0), 0, "truncating sampler");
+        assert_eq!(divisions(clamp, 1 << 20), 0, "linear magnification");
+        assert_eq!(divisions(clamp, 1 << 22), 0, "linear minification");
+        assert_eq!(divisions(clamp, 2 << 26), 0, "linear mip filter");
     }
 
     #[test]
