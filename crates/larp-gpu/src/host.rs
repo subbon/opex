@@ -3250,7 +3250,8 @@ fn create() -> windows::core::Result<Host> {
             software = software_adapter,
             "host device: native 16-bit shader ops"
         );
-        tracing::info!(enabled = larp_shader::emit::root_cbv_srv_enabled(), "host device: LARP_ROOT_CBV_SRV");`r`n        let neutral = OnceLock::new();
+        tracing::info!(enabled = larp_shader::emit::root_cbv_srv_enabled(), "host device: LARP_ROOT_CBV_SRV");
+        let neutral = OnceLock::new();
         match make_neutral_texture(&device, &queue) {
             Ok(texture) => {
                 let _ = neutral.set(texture);
