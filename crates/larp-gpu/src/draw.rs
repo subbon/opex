@@ -487,6 +487,9 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// Per-list deduplication of `Constants::At` raw SRVs keyed by
+    /// `(heap_key, buffer_raw, offset, aligned_size) -> slot`.
+    const_at_cache: crate::host::FastMap<(usize, usize, u64, u64), u32>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -885,6 +888,7 @@ impl State {
         self.singles.1.clear();
         self.table_slab.clear();
         self.list_views.clear();
+        self.const_at_cache.clear();
         self.tables_gone = true;
     }
 }
@@ -2677,6 +2681,7 @@ impl State {
             singles,
             table_slab,
             list_views,
+            const_at_cache,
             tables_gone,
             upload_blocks,
             part,
@@ -2755,6 +2760,7 @@ impl State {
         singles.1.reuse();
         table_slab.clear();
         list_views.reuse();
+        const_at_cache.reuse();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -6721,8 +6727,12 @@ impl State {
                     // (With the room a constant buffer view of them had:
                     // each source holds them on 256 bytes.)
                     host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                Some(Constants::At(buffer, offset)) => {
+                    let (index, made) = self.const_at_slot(heap_key, host, &buffer, offset, size)?;
+                    if made {
+                        count(constant_made_kind);
+                    }
                     count(constant_kind);
-                    count(constant_made_kind);
                     constants(index)
                 }
                 None => {
@@ -6833,6 +6843,29 @@ impl State {
         {
             repeat_differs("a buffer object's use under an open write lock", address, self.seen.opened);
         }
+    }
+
+    /// Returns a dynamic raw SRV slot in `heap_key` for `buffer[offset..+256B-aligned(size)]`,
+    /// deduplicating identical bindings across tables within the open command list.
+    fn const_at_slot(
+        &mut self,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        size: u32,
+    ) -> Option<(u32, bool)> {
+        // (With the room a constant buffer view of them had:
+        // each source holds them on 256 bytes.)
+        let aligned_size = u64::from(size).next_multiple_of(256);
+        let key = (heap_key, buffer.as_raw() as usize, offset, aligned_size);
+        if let Some(&cached) = self.const_at_cache.get(&key) {
+            return Some((cached, false));
+        }
+        let index = self.single(heap_key, host)?;
+        host.raw_at(index, buffer, offset, aligned_size);
+        self.const_at_cache.insert(key, index);
+        Some((index, true))
     }
 
     /// The slot of the list's own, in the view heap `heap_key`, that reads
@@ -9012,6 +9045,99 @@ mod tests {
             base_dt.as_secs_f64() * 1e9 / (ROUNDS * SWITCHES) as f64,
             opt_dt.as_secs_f64() * 1e6 / ROUNDS as f64,
             opt_dt.as_secs_f64() * 1e9 / (ROUNDS * SWITCHES) as f64,
+    fn const_at_cache_clears_on_drop_tables_and_clear() {
+        use super::State;
+
+        let mut state = Box::<State>::default();
+        state.const_at_cache.insert((1, 0x1000, 0, 256), 77);
+        state.const_at_cache.insert((1, 0x1000, 256, 256), 78);
+        assert_eq!(state.const_at_cache.get(&(1, 0x1000, 0, 256)), Some(&77));
+        assert_eq!(state.const_at_cache.get(&(2, 0x1000, 0, 256)), None);
+
+        state.tables_done();
+        assert!(state.const_at_cache.is_empty());
+
+        state.const_at_cache.insert((1, 0x2000, 512, 256), 99);
+        state.clear();
+        assert!(state.const_at_cache.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 device; tests and benchmarks const_at_cache vs per-entry single+raw_at"]
+    fn bench_const_at_cache_vs_single_raw_at() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        use super::State;
+
+        const DISTINCT: usize = 16;
+        const LOOKUPS: usize = 4_000;
+        const ROUNDS: usize = 10;
+
+        let list = crate::host::host().expect("D3D12 device").new_list().expect("host list");
+        let (buffer, base_off, _, _) =
+            list.scratch_view((DISTINCT * 256) as u64).expect("scratch buffer");
+        let heap = crate::descriptor::test_view_heap();
+        let host_heap = heap.host().expect("host view heap");
+        let heap_key = std::ptr::from_ref(heap.as_ref()) as usize;
+
+        // Correctness check: same buffer/offset/(256B-aligned size) reuses slot & reports made=false.
+        {
+            let mut st = Box::<State>::default();
+            let (s0, m0) = st.const_at_slot(heap_key, host_heap, &buffer, base_off, 192).unwrap();
+            let (s1, m1) = st.const_at_slot(heap_key, host_heap, &buffer, base_off, 256).unwrap();
+            let (s2, m2) = st.const_at_slot(heap_key, host_heap, &buffer, base_off + 256, 256).unwrap();
+            assert!(m0);
+            assert!(!m1);
+            assert!(m2);
+            assert_eq!(s0, s1);
+            assert_ne!(s0, s2);
+            st.tables_done();
+            let (s3, m3) = st.const_at_slot(heap_key, host_heap, &buffer, base_off, 192).unwrap();
+            assert!(m3);
+            let _ = s3;
+            st.clear();
+        }
+
+        let mut base_dt = std::time::Duration::ZERO;
+        let mut opt_dt = std::time::Duration::ZERO;
+        let mut st_base = Box::<State>::default();
+        let mut st_opt = Box::<State>::default();
+
+        for _ in 0..ROUNDS {
+            st_base.clear();
+            let t0 = Instant::now();
+            let mut sink0 = 0u64;
+            for i in 0..LOOKUPS {
+                let off = base_off + ((i & (DISTINCT - 1)) * 256) as u64;
+                let idx = st_base.single(heap_key, host_heap).expect("single slot");
+                host_heap.raw_at(idx, &buffer, off, 256);
+                sink0 ^= u64::from(idx);
+            }
+            base_dt += t0.elapsed();
+            black_box(sink0);
+            st_base.tables_done();
+
+            st_opt.clear();
+            let t1 = Instant::now();
+            let mut sink1 = 0u64;
+            for i in 0..LOOKUPS {
+                let off = base_off + ((i & (DISTINCT - 1)) * 256) as u64;
+                let (idx, _) = st_opt
+                    .const_at_slot(heap_key, host_heap, &buffer, off, 256)
+                    .expect("const_at_slot");
+                sink1 ^= u64::from(idx);
+            }
+            opt_dt += t1.elapsed();
+            black_box(sink1);
+            st_opt.tables_done();
+        }
+
+        eprintln!(
+            "const_at_cache benchmark ({LOOKUPS} lookups across {DISTINCT} views, {ROUNDS} rounds): baseline={:.2} us/list ({:.1} ns/op, {LOOKUPS} slots) | const_at_cache={:.2} us/list ({:.1} ns/op, {DISTINCT} slots)",
+            base_dt.as_secs_f64() * 1e6 / ROUNDS as f64,
+            base_dt.as_secs_f64() * 1e9 / (ROUNDS * LOOKUPS) as f64,
+            opt_dt.as_secs_f64() * 1e6 / ROUNDS as f64,
+            opt_dt.as_secs_f64() * 1e9 / (ROUNDS * LOOKUPS) as f64,
         );
     }
 }
