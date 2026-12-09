@@ -956,28 +956,71 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// Worker count for background texture detiling: scales gently with host
+/// logical CPUs (`logical / 4`, clamped to `1..=4`) so 4-thread hosts keep 1
+/// worker while 8–32+ thread hosts parallelize streaming bursts across 2–4
+/// workers without bloating retained TLS scratch.
+const fn texture_worker_count(logical_cpus: usize) -> usize {
+    let scaled = logical_cpus / 4;
+    if scaled < 1 {
+        1
+    } else if scaled > 4 {
+        4
+    } else {
+        scaled
+    }
+}
+
+/// Hands `late` to the background texture worker pool, started at the first
+/// event. Without workers the drain reads it inline.
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+    static POOL: OnceLock<Option<Arc<(Mutex<std::collections::VecDeque<Arc<Late>>>, std::sync::Condvar)>>> =
+        OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let count = std::thread::available_parallelism()
+            .map_or(2, |n| texture_worker_count(n.get()));
+        let shared = Arc::new((
+            Mutex::new(std::collections::VecDeque::<Arc<Late>>::new()),
+            std::sync::Condvar::new(),
+        ));
+        let mut spawned = 0usize;
+        for i in 0..count {
+            let shared = Arc::clone(&shared);
+            let work = move || {
+                crate::host::frame_thread();
+                let (lock, ready) = &*shared;
+                loop {
+                    let next = {
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while q.is_empty() {
+                            q = ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        q.pop_front()
+                    };
+                    if let Some(late) = next {
+                        read_late(&late, false);
+                    }
+                }
+            };
+            match std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(work) {
+                Ok(_) => spawned += 1,
+                Err(e) => {
+                    tracing::warn!(worker = i, "texture events: could not spawn texture worker: {e}");
+                    break;
+                }
             }
         }
+        if spawned > 0 {
+            Some(shared)
+        } else {
+            tracing::warn!("texture events: no texture threads, the drains read the textures' bytes");
+            None
+        }
     });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    if let Some(shared) = pool {
+        let (lock, ready) = &**shared;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).push_back(late.clone());
+        ready.notify_one();
     }
 }
 
@@ -1143,6 +1186,11 @@ enum Reader {
 /// thread's buffer held, and nothing may look at them. Also returns, in
 /// diagnostics builds, the bytes of the runs that were not there (by
 /// 64 KiB block, `crate::texture::mapped_bytes`; 0 in other builds).
+/// Maximum retained capacity of each thread's [`READ`] staging scratch so
+/// multiple background detile workers cannot permanently pin multi-megabyte
+/// buffers after an outlier large texture.
+const MAX_RETAINED_READ: usize = 4 << 20;
+
 fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, f: impl FnOnce(&[u8]) -> R) -> (R, u64) {
     READ.with(|read| {
         let mut read = read.borrow_mut();
@@ -1168,7 +1216,12 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
                 crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
             }
         }
-        (f(bytes), missing)
+        let result = f(bytes);
+        if read.capacity() > MAX_RETAINED_READ {
+            read.clear();
+            read.shrink_to(MAX_RETAINED_READ);
+        }
+        (result, missing)
     })
 }
 
@@ -3616,6 +3669,20 @@ pub(crate) struct Drained {
 /// What waits for the submission about to start (`Host::texture_send`):
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now. None if nothing waits.
+/// Work-steals waiting items from the tail while background `larp-textures-*`
+/// workers drain FIFO from the head, then ensures every remaining in-flight
+/// item has finished before returning.
+fn drain_unread_with<T>(unread: &[T], mut is_waiting: impl FnMut(&T) -> bool, mut visit: impl FnMut(&T)) {
+    for item in unread.iter().rev() {
+        if is_waiting(item) {
+            visit(item);
+        }
+    }
+    for item in unread {
+        visit(item);
+    }
+}
+
 pub(crate) fn take() -> Option<Drained> {
     let _zone = larp_tracy::zone!("texture events: take for a submission");
     #[cfg(feature = "diagnostics")]
@@ -3638,9 +3705,11 @@ pub(crate) fn take() -> Option<Drained> {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
-        for late in &unread {
-            read_late(late, true);
-        }
+        drain_unread_with(
+            &unread,
+            |late| matches!(*late.state(), Bytes::Waiting),
+            |late| read_late(late, true),
+        );
         let taken = with_queue(|q| {
             if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
                 return None;
@@ -4906,5 +4975,62 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_RETAINED_READ, READ, Reader, drain_unread_with, texture_worker_count, with_runs};
+
+    #[test]
+    fn texture_worker_count_scales_and_clamps_between_one_and_four() {
+        assert_eq!(texture_worker_count(1), 1);
+        assert_eq!(texture_worker_count(4), 1);
+        assert_eq!(texture_worker_count(6), 1);
+        assert_eq!(texture_worker_count(8), 2);
+        assert_eq!(texture_worker_count(12), 3);
+        assert_eq!(texture_worker_count(16), 4);
+        assert_eq!(texture_worker_count(32), 4);
+        assert_eq!(texture_worker_count(64), 4);
+    }
+
+    #[test]
+    fn drain_unread_steals_waiting_from_tail_before_waiting_on_in_flight_head() {
+        // Item 0 is already being read by a background worker (state = 1);
+        // items 1, 2, 3 are still waiting (state = 0).
+        let states = [
+            std::cell::Cell::new(1u8),
+            std::cell::Cell::new(0u8),
+            std::cell::Cell::new(0u8),
+            std::cell::Cell::new(0u8),
+        ];
+        let items = [0usize, 1, 2, 3];
+        let mut order = Vec::new();
+        drain_unread_with(
+            &items,
+            |&i| states[i].get() == 0,
+            |&i| {
+                order.push(i);
+                states[i].set(2);
+            },
+        );
+        // Pass 1 steals waiting items from the tail (3, 2, 1) without blocking on 0;
+        // pass 2 then visits every item (0, 1, 2, 3) to await any in-flight head item.
+        assert_eq!(order, vec![3, 2, 1, 0, 1, 2, 3]);
+        assert!(states.iter().all(|s| s.get() == 2));
+    }
+
+    #[test]
+    fn with_runs_shrinks_oversized_tls_read_buffer() {
+        let (len, _) = with_runs(0, MAX_RETAINED_READ + (1 << 20), &[], Reader::Thread, |buf| buf.len());
+        assert_eq!(len, MAX_RETAINED_READ + (1 << 20));
+        READ.with(|read| assert!(read.borrow().capacity() <= MAX_RETAINED_READ));
+
+        let (small_len, _) = with_runs(0, 1024, &[], Reader::Thread, |buf| buf.len());
+        assert_eq!(small_len, 1024);
+        READ.with(|read| {
+            let cap = read.borrow().capacity();
+            assert!((1024..=MAX_RETAINED_READ).contains(&cap), "unexpected cap {cap}");
+        });
     }
 }
