@@ -1566,6 +1566,41 @@ pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
 }
 
+/// Decodes a [`Record`] directly from 32 already-loaded slot bytes (`[u64; 4]`),
+/// avoiding redundant reads of the descriptor slot in hot loops.
+#[inline]
+pub(crate) fn staged_record_from_raw(raw: [u64; 4]) -> Option<Record> {
+    let tag = raw[0] as u32;
+    let i = (raw[0] >> 32) as u32;
+    let generation = raw[1] as u32;
+    if tag != VIEW_TAG || generation >> KIND_SHIFT == CONSTANT {
+        return None;
+    }
+    Some(Record {
+        i,
+        generation,
+        carried: [
+            (raw[1] >> 32) as u32,
+            raw[2] as u32,
+            (raw[2] >> 32) as u32,
+            raw[3] as u32,
+            (raw[3] >> 32) as u32,
+        ],
+    })
+}
+
+/// Decodes a [`View`] directly from 32 already-loaded slot bytes (`[u64; 4]`).
+#[inline]
+pub(crate) fn view_from_raw(raw: [u64; 4]) -> Option<View> {
+    let tag = raw[0] as u32;
+    if tag != VIEW_TAG {
+        return None;
+    }
+    let i = (raw[0] >> 32) as u32;
+    let generation = raw[1] as u32;
+    view_at(i, generation)
+}
+
 /// A description of `N` words, if the title passes one.
 fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     // SAFETY: the title passes a description or null.
