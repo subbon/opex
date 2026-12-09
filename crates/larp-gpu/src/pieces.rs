@@ -112,7 +112,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -124,10 +124,6 @@ pub(crate) const LARGE: u64 = 256 << 20;
 const TAIL: u64 = 1 << 20;
 /// A piece's alignment and unit.
 const UNIT: u64 = 256;
-/// The units of a large buffer pieces may take.
-const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
-/// A piece over this many bytes gets a buffer of its own.
-const OWN: u64 = LARGE / 2;
 /// The bytes of a large buffer that get their memory together: large enough
 /// that the pieces made and released each frame map and unmap few of them
 /// (a mapping is an operation on the graphics queue, which the copy queue
@@ -243,11 +239,101 @@ impl Piece {
     }
 }
 
+const GEOMETRY_SLAB_MIN_MB: u64 = 32;
+const GEOMETRY_SLAB_MAX_MB: u64 = LARGE >> 20;
+
+/// Optional override for the committed size of each large streamed-geometry
+/// buffer (`LARP_GEOMETRY_SLAB_MB`), in MiB (`32..=256`, rounded down to a
+/// multiple of `CHUNK` = 4 MiB). Strictly default-OFF (`LARGE` = 256 MiB)
+/// when unset, `0`, or invalid. Address-range slot stride stays `LARGE`.
+fn parse_geometry_slab_bytes(value: Option<&str>) -> (u64, bool) {
+    let Some(s) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (LARGE, false);
+    };
+    let Ok(mb) = s.parse::<u64>() else {
+        tracing::warn!(
+            "LARP_GEOMETRY_SLAB_MB: {s:?} is not a positive integer MB; keeping default {} MB",
+            LARGE >> 20
+        );
+        return (LARGE, false);
+    };
+    if mb == 0 {
+        return (LARGE, false);
+    }
+    let clamped = mb.clamp(GEOMETRY_SLAB_MIN_MB, GEOMETRY_SLAB_MAX_MB);
+    let aligned = ((clamped << 20) / CHUNK) * CHUNK;
+    (aligned.max(GEOMETRY_SLAB_MIN_MB << 20), true)
+}
+
+fn geometry_slab_bytes() -> u64 {
+    static SLAB: OnceLock<u64> = OnceLock::new();
+    *SLAB.get_or_init(|| {
+        let (bytes, overridden) =
+            parse_geometry_slab_bytes(std::env::var("LARP_GEOMETRY_SLAB_MB").ok().as_deref());
+        if overridden {
+            tracing::info!(
+                slab_mb = bytes >> 20,
+                "pieces: geometry large-buffer slab size overridden (LARP_GEOMETRY_SLAB_MB)"
+            );
+        }
+        bytes
+    })
+}
+
+fn parse_geometry_reclaim_empty(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Opt-in (`LARP_GEOMETRY_RECLAIM_EMPTY=1`): when non-sparse large geometry
+/// slabs (`b.sparse.is_none()`) settle completely empty, free excess empty
+/// slabs while retaining one warm spare slab. Strictly default-OFF.
+fn geometry_reclaim_empty() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_geometry_reclaim_empty(
+            std::env::var("LARP_GEOMETRY_RECLAIM_EMPTY").ok().as_deref(),
+        );
+        if on {
+            tracing::info!(
+                "pieces: reclaiming excess completely-empty non-sparse geometry slabs, keeping 1 spare (LARP_GEOMETRY_RECLAIM_EMPTY)"
+            );
+        }
+        on
+    })
+}
+
+fn slab_units(bytes: u64) -> u32 {
+    ((bytes.saturating_sub(TAIL)) / UNIT) as u32
+}
+
+fn slab_is_completely_empty(bytes: u64, free: &BTreeMap<u32, u32>) -> bool {
+    let total_units = slab_units(bytes);
+    total_units > 0 && free.len() == 1 && free.get(&0) == Some(&total_units)
+}
+
+/// Given `(slot, is_completely_empty_non_sparse)` for each buffer, returns
+/// the excess empty slab slots to reclaim while keeping the lowest-slot empty
+/// slab as a warm spare (matching `room()`'s first-fit `BTreeMap` scan order).
+fn excess_empty_slab_slots<I>(slabs: I) -> Vec<u32>
+where
+    I: IntoIterator<Item = (u32, bool)>,
+{
+    let mut empty: Vec<u32> =
+        slabs.into_iter().filter_map(|(slot, is_empty)| is_empty.then_some(slot)).collect();
+    if empty.len() <= 1 {
+        return Vec::new();
+    }
+    empty.sort_unstable();
+    empty.split_off(1)
+}
+
 /// A buffer of pieces: a large one (its free units) or one of its own.
 struct Buffer {
     resource: ID3D12Resource,
     /// The slots it takes.
     slots: u32,
+    /// Committed bytes of this buffer.
+    bytes: u64,
     /// A large buffer's free units: first unit → units, apart.
     free: Option<BTreeMap<u32, u32>>,
     /// A large buffer that is a reserved one: its memory follows its
@@ -353,11 +439,13 @@ impl State {
     fn settle(&mut self) -> Vec<SettledDrop> {
         let finished = crate::host::submissions().1;
         let mut dropped = Vec::new();
+        let mut units_settled = false;
         while self.resting.front().is_some_and(|r| r.0 <= finished) {
             let Some((_, rest)) = self.resting.pop_front() else { break };
             add(SETTLED, 1);
             match rest {
                 Rest::Units(slot, first, n, span) => {
+                    units_settled = true;
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
                         give(free, first, n);
                     }
@@ -381,6 +469,32 @@ impl State {
                         // keep the buffer; drop outside `STATE`.
                         dropped.push(SettledDrop::Buffer(b));
                     }
+                }
+            }
+        }
+        if units_settled && geometry_reclaim_empty() {
+            let reclaim = excess_empty_slab_slots(self.buffers.iter().map(|(&slot, b)| {
+                let empty_non_sparse = b.sparse.is_none()
+                    && b.free.as_ref().is_some_and(|free| slab_is_completely_empty(b.bytes, free));
+                (slot, empty_non_sparse)
+            }));
+            for slot in reclaim {
+                if let Some(b) = self.buffers.remove(&slot) {
+                    let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+                    for s in slot..slot + b.slots {
+                        self.taken[s as usize] = false;
+                        if let Some(e) = shadows.get_mut(s as usize) {
+                            *e = None;
+                        }
+                    }
+                    let start = slot_address(slot);
+                    crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
+                    tracing::debug!(
+                        slot,
+                        bytes_mb = b.bytes >> 20,
+                        "pieces: reclaimed excess empty non-sparse geometry slab"
+                    );
+                    dropped.push(SettledDrop::Buffer(b));
                 }
             }
         }
@@ -455,8 +569,9 @@ impl State {
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
-        self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
+        let units = slab_units(size);
+        let free = large.then(|| BTreeMap::from([(0, units)]));
+        self.buffers.insert(slot, Buffer { resource, slots, bytes: size, free, sparse });
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
@@ -471,7 +586,9 @@ impl State {
     /// it holds of a reserved buffer. `None` too (counted with no buffer)
     /// where the card has no memory for a chunk it needs.
     fn room(&mut self, len: u64) -> Option<(u32, u64, Option<crate::sparse::Span>)> {
-        if len > OWN {
+        let slab = geometry_slab_bytes();
+        let own = slab / 2;
+        if len > own {
             let size = (len + TAIL).next_multiple_of(1 << 16);
             let slot = self.new_buffer(size.div_ceil(LARGE) as u32, size, false)?;
             return Some((slot, 0, None));
@@ -488,7 +605,7 @@ impl State {
         let (slot, first) = match found {
             Some(found) => found,
             None => {
-                let slot = self.new_buffer(1, LARGE, true)?;
+                let slot = self.new_buffer(1, slab, true)?;
                 let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
                 (slot, take_units(free, n)?)
             }
@@ -1548,5 +1665,57 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod geometry_slab_tests {
+    use super::*;
+
+    #[test]
+    fn geometry_slab_defaults_to_large_and_clamps_to_chunk_multiples() {
+        assert_eq!(parse_geometry_slab_bytes(None), (LARGE, false));
+        assert_eq!(parse_geometry_slab_bytes(Some("")), (LARGE, false));
+        assert_eq!(parse_geometry_slab_bytes(Some("0")), (LARGE, false));
+        assert_eq!(parse_geometry_slab_bytes(Some("abc")), (LARGE, false));
+        assert_eq!(parse_geometry_slab_bytes(Some("16")), (32 << 20, true));
+        assert_eq!(parse_geometry_slab_bytes(Some("64")), (64 << 20, true));
+        assert_eq!(parse_geometry_slab_bytes(Some("66")), (64 << 20, true));
+        assert_eq!(parse_geometry_slab_bytes(Some("128")), (128 << 20, true));
+        assert_eq!(parse_geometry_slab_bytes(Some("512")), (LARGE, true));
+    }
+
+    #[test]
+    fn geometry_reclaim_empty_defaults_off_and_keeps_one_empty_spare_slab() {
+        assert!(!parse_geometry_reclaim_empty(None));
+        for off in ["", "0", "off", "false", "no", "2"] {
+            assert!(!parse_geometry_reclaim_empty(Some(off)));
+        }
+        for on in ["1", "on", "ON", "true", "Yes", " 1 "] {
+            assert!(parse_geometry_reclaim_empty(Some(on)));
+        }
+
+        let slab_bytes = 64 << 20;
+        let total_units = slab_units(slab_bytes);
+        let mut free = BTreeMap::from([(0, total_units)]);
+        assert!(slab_is_completely_empty(slab_bytes, &free));
+
+        // Taking units makes the slab non-empty; giving them back coalesces it to empty.
+        let a = take_units(&mut free, 16).unwrap();
+        let b = take_units(&mut free, 32).unwrap();
+        assert!(!slab_is_completely_empty(slab_bytes, &free));
+        give(&mut free, a, 16);
+        assert!(!slab_is_completely_empty(slab_bytes, &free));
+        give(&mut free, b, 32);
+        assert!(slab_is_completely_empty(slab_bytes, &free));
+
+        // 0 or 1 empty slabs: nothing reclaimed (always keep 1 empty spare).
+        assert_eq!(excess_empty_slab_slots([(0, false), (1, false)]), Vec::<u32>::new());
+        assert_eq!(excess_empty_slab_slots([(0, false), (2, true)]), Vec::<u32>::new());
+        // Multiple empty slabs: keep lowest-slot empty slab (slot 1), reclaim higher excess (3, 5).
+        assert_eq!(
+            excess_empty_slab_slots([(0, false), (5, true), (1, true), (2, false), (3, true)]),
+            vec![3, 5]
+        );
     }
 }
