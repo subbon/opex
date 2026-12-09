@@ -369,6 +369,10 @@ pub(crate) struct Range {
     array: bool,
     /// Its bytes' memory in a reserved pool ([`allocate`]); `None` in a whole one.
     span: Option<Span>,
+    /// Number of live [`Structure`] owners currently referencing this range via [`OwnedRange`].
+    /// Independent of `LIVE.ranges`, TLAS `Structure::ranges`, and in-flight `HostList` holds so
+    /// CoW in-place reuse checks exclusive BLAS ownership accurately.
+    blas_owners: std::sync::atomic::AtomicU32,
 }
 
 impl Drop for Range {
@@ -376,6 +380,39 @@ impl Drop for Range {
         if let Some(p) = ranges().as_mut() {
             p.give(self);
         }
+    }
+}
+
+/// Exclusive/shared BLAS ownership handle for a pool [`Range`] held by [`Structure::range`].
+pub(super) struct OwnedRange(Arc<Range>);
+
+impl OwnedRange {
+    #[inline]
+    fn new_exclusive(r: Arc<Range>) -> Self {
+        r.blas_owners.fetch_add(1, Ordering::AcqRel);
+        Self(r)
+    }
+
+    #[inline]
+    pub(super) fn share(&self) -> Self {
+        self.0.blas_owners.fetch_add(1, Ordering::AcqRel);
+        Self(self.0.clone())
+    }
+
+    #[inline]
+    fn is_exclusive(&self) -> bool {
+        self.0.blas_owners.load(Ordering::Acquire) == 1
+    }
+
+    #[inline]
+    pub(super) fn arc(&self) -> &Arc<Range> {
+        &self.0
+    }
+}
+
+impl Drop for OwnedRange {
+    fn drop(&mut self) {
+        self.0.blas_owners.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -461,7 +498,14 @@ impl Pool {
             self.copy_bytes += len;
             self.triangles += triangles;
         }
-        Some(Range { at, len, triangles, array, span: None })
+        Some(Range {
+            at,
+            len,
+            triangles,
+            array,
+            span: None,
+            blas_owners: std::sync::atomic::AtomicU32::new(0),
+        })
     }
 
     /// `r`'s bytes free again, joined with the free ranges beside them.
@@ -863,7 +907,7 @@ struct Structure {
     holds: Option<Arc<Holds>>,
     /// A bottom level's copy of its positions, a top level's instance
     /// array (none for a bottom level whose copy was refused, or with no triangles).
-    range: Option<Arc<Range>>,
+    range: Option<OwnedRange>,
     /// A top level: the copies of the bottom levels alive when it was built.
     ranges: Option<Arc<Vec<Arc<Range>>>>,
     /// Built with `ALLOW_COMPACTION` (a clone keeps the flag; a compacted structure is not
@@ -982,7 +1026,7 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)>
         (
             s.gpu,
             s.resource.as_raw() as usize,
-            s.range.as_ref().map_or(0, |r| Arc::as_ptr(r) as usize),
+            s.range.as_ref().map_or(0, |r| Arc::as_ptr(r.arc()) as usize),
             s.span.as_ref().map(|p| p.chunks()),
         )
     })
@@ -1105,11 +1149,11 @@ fn live() -> Arc<Live> {
                     s.top,
                     address,
                     s.gpu,
-                    s.range.as_ref().map_or(NONE, |r| r.at as u32),
+                    s.range.as_ref().map_or(NONE, |r| r.arc().at as u32),
                     &s.resource,
                     s.lease.as_ref(),
                     s.span.as_ref(),
-                    s.range.as_ref(),
+                    s.range.as_ref().map(OwnedRange::arc),
                 )
             });
         let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, count);
@@ -1272,8 +1316,8 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         }
         let array = match &s.range {
             Some(r) => {
-                list.hold(Box::new(r.clone()));
-                pool + r.at
+                list.hold(Box::new(r.arc().clone()));
+                pool + r.arc().at
             }
             None => pool,
         };
@@ -2357,19 +2401,37 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
         }
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
-        let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
+        let (from_range, ranges) = (from.range.as_ref().map(OwnedRange::share), from.ranges.clone());
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
             gone(m, dest);
             return;
         };
         let (resource, gpu) = (block, dest);
-        // The copy's positions: the destination's own range again where it holds them, else a
-        // new one.
-        let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
-        let range = from_range.as_ref().and_then(|f| {
-            let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
-            own.or_else(|| allocate(f.len, f.triangles, f.array))
-        });
+        // Zero-copy CoW position sharing for BLAS copies (`!top`): compacted or cloned
+        // BLASes have bit-identical triangle positions to `source`, so sharing `from_range`
+        // via `OwnedRange::share()` eliminates the `rt_copy` compute dispatch, compute PSO
+        // invalidation, positions-pool UAV barrier, and duplicate pool VRAM. (`record_jobs`
+        // checks `OwnedRange::is_exclusive()` before overwriting any range in place.)
+        let (range, need_copy) = if !top {
+            (from_range.as_ref().map(OwnedRange::share), false)
+        } else {
+            let fits = |s: &Structure| {
+                s.range
+                    .as_ref()
+                    .zip(from_range.as_ref())
+                    .is_some_and(|(d, f)| d.arc().len >= f.arc().len && d.is_exclusive())
+            };
+            let range = from_range.as_ref().and_then(|f| {
+                let own = m
+                    .get(&dest)
+                    .filter(|s| s.top == top && fits(s))
+                    .and_then(|s| s.range.as_ref().map(OwnedRange::share));
+                own.or_else(|| {
+                    allocate(f.arc().len, f.arc().triangles, f.arc().array).map(OwnedRange::new_exclusive)
+                })
+            });
+            (range, true)
+        };
         if top && from_range.is_some() && range.is_none() {
             // No room for the instance array: no host structure.
             gone(m, dest);
@@ -2386,26 +2448,29 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             l4.ResourceBarrier(&[uav_barrier_for(&from_resource)]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
-        if let (Some(f), Some(r)) = (&from_range, &range) {
+        let copied_pool = need_copy && from_range.is_some() && range.is_some();
+        if copied_pool
+            && let (Some(f), Some(r)) = (&from_range, &range)
+        {
             let copies = &ready.copies;
             copies.copy.bind(l);
-            let quads = (f.len / 16) as u32;
+            let quads = (f.arc().len / 16) as u32;
             let groups = quads.div_ceil(64).clamp(1, MOST_GROUPS);
             // SAFETY: an open list; the pool lives as long as the process, both ranges while
             // the list holds them.
             unsafe {
-                let constants = [f.at as u32, r.at as u32, quads, groups * 64];
+                let constants = [f.arc().at as u32, r.arc().at as u32, quads, groups * 64];
                 l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                 l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
                 l.list.Dispatch(groups, 1, 1);
             }
-            l.hold(Box::new([f.clone(), r.clone()]));
+            l.hold(Box::new([f.arc().clone(), r.arc().clone()]));
             state.host_compute_lost();
             POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
         }
         // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
         unsafe {
-            if from_range.is_some() && range.is_some() {
+            if copied_pool {
                 l4.ResourceBarrier(&[uav_barrier_for(&resource), uav_barrier_for(&ready.copies._pool)]);
             } else {
                 l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
@@ -3367,24 +3432,29 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // in place whose copy moved is read through its old copy until the next top-level
             // build: positions of before, bounded by that copy's own counts.
             let range = if job.top {
-                job.array.clone()
+                job.array.clone().map(OwnedRange::new_exclusive)
             } else {
                 let (len, triangles) = copy_len(&job.geometries);
+                // Check exclusive BLAS ownership via `OwnedRange::is_exclusive()` (independent
+                // of `LIVE.ranges`, TLAS `ranges`, and in-flight command lists). Sharing while
+                // `m` is locked keeps `old.range` intact for `put()`'s `BOTTOMS` diff check,
+                // then drops `old` inside `put()` bringing `blas_owners` right back to 1.
                 let own = m
                     .get(&job.dest)
                     .filter(|s| s.gpu == gpu)
-                    .and_then(|s| s.range.clone())
-                    .filter(|r| r.len >= len);
+                    .and_then(|s| s.range.as_ref())
+                    .filter(|r| r.arc().len >= len && r.is_exclusive())
+                    .map(OwnedRange::share);
                 let range = if triangles == 0 {
                     None
                 } else if let Some(own) = own {
                     POS[X_IN_PLACE].fetch_add(1, Ordering::Relaxed);
                     Some(own)
                 } else {
-                    allocate(len, triangles, false)
+                    allocate(len, triangles, false).map(OwnedRange::new_exclusive)
                 };
                 if let Some(r) = &range {
-                    writes.push((k, r.clone()));
+                    writes.push((k, r.arc().clone()));
                 }
                 range
             };
@@ -5351,6 +5421,39 @@ mod live_parts_tests {
         let g1 = HEAP_STRUCTURES_GEN.load(Ordering::Acquire);
         assert!(g1 > g0);
         assert!(!heap_structures_cache_hit(cached, 42, g1), "epoch bump must miss");
+    }
+
+    #[test]
+    fn owned_range_tracks_blas_owners_independently_of_arc_refs() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU32;
+        use super::{OwnedRange, Range};
+
+        let r = Arc::new(Range {
+            at: 0,
+            len: 256,
+            triangles: 4,
+            array: false,
+            span: None,
+            blas_owners: AtomicU32::new(0),
+        });
+        let owner_a = OwnedRange::new_exclusive(r.clone());
+        assert!(owner_a.is_exclusive());
+
+        let _live_ref = r.clone();
+        let _tlas_ref = r.clone();
+        let _list_ref = r.clone();
+        assert_eq!(Arc::strong_count(&r), 5);
+        assert!(owner_a.is_exclusive());
+
+        let owner_b = owner_a.share();
+        assert!(!owner_a.is_exclusive());
+        assert!(!owner_b.is_exclusive());
+
+        drop(owner_a);
+        assert!(owner_b.is_exclusive());
+        drop(owner_b);
+        assert_eq!(r.blas_owners.load(std::sync::atomic::Ordering::Acquire), 0);
     }
 
     #[test]
