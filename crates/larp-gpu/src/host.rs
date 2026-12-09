@@ -17564,11 +17564,18 @@ impl Host {
                     std::mem::size_of::<windows::core::BOOL>() as u32,
                 )
             });
-            let no_tearing = std::env::var("LARP_NO_TEARING")
+            let tearing_env = std::env::var("LARP_NO_TEARING")
                 .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+                .map(|v| v.trim().to_ascii_lowercase());
+            let no_tearing = tearing_env
+                .as_deref()
+                .is_some_and(|v| matches!(v, "1" | "on" | "true"));
+            let force_tearing = tearing_env
+                .as_deref()
+                .is_some_and(|v| matches!(v, "0" | "off" | "false"));
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
-            // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
+            // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter,
+            // unless explicitly overridden with LARP_NO_TEARING=0/off/false.
             let oversized = {
                 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
                 #[link(name = "user32")]
@@ -17609,7 +17616,7 @@ impl Host {
                 Ordering::Relaxed,
             );
             TEARING.store(
-                !no_tearing && !oversized && asked.is_ok() && tearing.as_bool(),
+                !no_tearing && (force_tearing || !oversized) && asked.is_ok() && tearing.as_bool(),
                 Ordering::Relaxed,
             );
             let desc = DXGI_SWAP_CHAIN_DESC1 {
