@@ -1907,11 +1907,9 @@ struct Picks {
     /// The slots of each watched range.
     by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
     /// Per host copy that slots' views read (by the copy's address): what
-    /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
-    /// refreshes each copy over the span its views cover, and working the
-    /// spans out from every slot at every pass was most of the pass (some
-    /// 80,000 slots for 6,400 copies, each hashed into a map made anew).
-    spans: crate::host::FastMap<usize, Span>,
+    /// they read of it ([`Span`]), with a cached flattened slice rebuilt only
+    /// when `take`/`put` mutates `spans`.
+    spans: SpanSet<crate::shadow::Shadow>,
     /// The slots whose view reads a copy.
     views: u32,
 }
@@ -1919,10 +1917,89 @@ struct Picks {
 /// The views of [`Picks`]' slots that read one host copy: where they begin
 /// and end in title memory, each with the number of views there. The span
 /// they cover is from the lowest beginning to the highest end.
-struct Span {
-    shadow: std::sync::Arc<crate::shadow::Shadow>,
+struct Span<T> {
+    shadow: std::sync::Arc<T>,
     from: std::collections::BTreeMap<u64, u32>,
     to: std::collections::BTreeMap<u64, u32>,
+}
+
+type FlatSpans<T> = std::sync::Arc<Vec<(std::sync::Arc<T>, u64, u64)>>;
+
+struct SpanSet<T> {
+    spans: crate::host::FastMap<usize, Span<T>>,
+    flat: Option<FlatSpans<T>>,
+    dirty: bool,
+}
+
+impl<T> Default for SpanSet<T> {
+    fn default() -> Self {
+        Self { spans: Default::default(), flat: None, dirty: false }
+    }
+}
+
+impl<T> SpanSet<T> {
+    fn add(&mut self, shadow: &std::sync::Arc<T>, from: u64, to: u64) {
+        let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| Span {
+            shadow: shadow.clone(),
+            from: Default::default(),
+            to: Default::default(),
+        });
+        *span.from.entry(from).or_default() += 1;
+        *span.to.entry(to).or_default() += 1;
+        self.dirty = true;
+    }
+
+    fn remove(&mut self, shadow: &std::sync::Arc<T>, from: u64, to: u64) -> bool {
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let Some(span) = self.spans.get_mut(&key) else {
+            return false;
+        };
+        for (ends, at) in [(&mut span.from, from), (&mut span.to, to)] {
+            if let Some(n) = ends.get_mut(&at) {
+                *n -= 1;
+                if *n == 0 {
+                    ends.remove(&at);
+                }
+            }
+        }
+        if span.from.is_empty() {
+            self.spans.remove(&key);
+            // Drop any cached `Arc<T>` immediately when no active pass holds
+            // the snapshot (preserving capacity for reuse); otherwise detach
+            // cleanly so in-flight batches keep their snapshot untouched.
+            if let Some(flat) = self.flat.as_mut().and_then(std::sync::Arc::get_mut) {
+                flat.clear();
+            } else {
+                self.flat = None;
+            }
+        }
+        self.dirty = true;
+        true
+    }
+
+    fn snapshot(&mut self) -> FlatSpans<T> {
+        if self.dirty || self.flat.is_none() {
+            let iter = self
+                .spans
+                .values()
+                .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)));
+            if let Some(flat) = self.flat.as_mut().and_then(std::sync::Arc::get_mut) {
+                flat.clear();
+                flat.extend(iter);
+            } else {
+                let mut vec = Vec::with_capacity(self.spans.len());
+                vec.extend(iter);
+                self.flat = Some(std::sync::Arc::new(vec));
+            }
+            self.dirty = false;
+        }
+        std::sync::Arc::clone(self.flat.as_ref().expect("snapshot populated"))
+    }
+
+    #[cfg(test)]
+    fn is_dirty(&self) -> bool {
+        self.dirty
+    }
 }
 
 /// Per host view heap: what each slot's buffer view reads, kept from pass to
@@ -1958,22 +2035,10 @@ impl Picks {
         if let Some(entry) = was.entry {
             self.by_entry.remove(&(entry, slot));
         }
-        if let Some((shadow, from, to)) = &was.copy {
-            let key = std::sync::Arc::as_ptr(shadow) as usize;
-            if let Some(span) = self.spans.get_mut(&key) {
-                for (ends, at) in [(&mut span.from, from), (&mut span.to, to)] {
-                    if let Some(n) = ends.get_mut(at) {
-                        *n -= 1;
-                        if *n == 0 {
-                            ends.remove(at);
-                        }
-                    }
-                }
-                if span.from.is_empty() {
-                    self.spans.remove(&key);
-                }
-                self.views -= 1;
-            }
+        if let Some((shadow, from, to)) = &was.copy
+            && self.spans.remove(shadow, *from, *to)
+        {
+            self.views -= 1;
         }
         if let Some(at) = self.by_watch.get_mut(&was.watch) {
             at.remove(&slot);
@@ -1989,13 +2054,7 @@ impl Picks {
             self.by_entry.insert((entry, slot));
         }
         if let Some((shadow, from, to)) = &picked.copy {
-            let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| Span {
-                shadow: shadow.clone(),
-                from: Default::default(),
-                to: Default::default(),
-            });
-            *span.from.entry(*from).or_default() += 1;
-            *span.to.entry(*to).or_default() += 1;
+            self.spans.add(shadow, *from, *to);
             self.views += 1;
         }
         self.by_watch.entry(picked.watch).or_default().insert(slot);
@@ -4569,11 +4628,7 @@ impl State {
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
-        let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
-            .spans
-            .values()
-            .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
-            .collect();
+        let spans = picks.spans.snapshot();
         drop(kept);
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
@@ -4585,7 +4640,7 @@ impl State {
         static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
         let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
         let whole = whole.get_or_insert_with(Default::default);
-        for (shadow, from, to) in &spans {
+        for (shadow, from, to) in spans.iter() {
             if shadow.unwatched() {
                 // By the copy's number: a copy made where one let go was
                 // (`shadow::let_go_idle`) has never been refreshed.
@@ -9468,5 +9523,62 @@ mod hud_scissors_reuse_tests {
         map_hud_scissors_into(&mut output, &[], viewport);
         assert!(output.is_empty());
         assert_eq!(output.capacity(), capacity);
+    }
+}
+
+#[cfg(test)]
+mod span_set_tests {
+    use super::SpanSet;
+    use std::sync::Arc;
+
+    #[test]
+    fn span_set_invalidates_and_drops_removed_arc_immediately() {
+        let a = Arc::new(1u64);
+        let b = Arc::new(2u64);
+        let mut set = SpanSet::default();
+
+        set.add(&a, 100, 200);
+        assert!(set.is_dirty());
+        assert_eq!(&*set.snapshot(), &[(Arc::clone(&a), 100, 200)]);
+        assert!(!set.is_dirty());
+
+        set.add(&a, 50, 300);
+        assert!(set.is_dirty());
+        assert_eq!(&*set.snapshot(), &[(Arc::clone(&a), 50, 300)]);
+        assert!(!set.is_dirty());
+
+        set.add(&b, 0, 64);
+        assert!(set.is_dirty());
+        let flat = set.snapshot();
+        assert_eq!(flat.len(), 2);
+        assert!(flat.iter().any(|(s, f, t)| Arc::ptr_eq(s, &a) && *f == 50 && *t == 300));
+        assert!(flat.iter().any(|(s, f, t)| Arc::ptr_eq(s, &b) && *f == 0 && *t == 64));
+        drop(flat);
+
+        assert!(set.remove(&a, 50, 300));
+        assert!(set.is_dirty());
+        let flat = set.snapshot();
+        assert_eq!(flat.len(), 2);
+        assert!(flat.iter().any(|(s, f, t)| Arc::ptr_eq(s, &a) && *f == 100 && *t == 200));
+        drop(flat);
+
+        assert!(set.remove(&a, 100, 200));
+        assert!(set.is_dirty());
+        assert_eq!(Arc::strong_count(&a), 1);
+
+        let held_snap = set.snapshot();
+        assert_eq!(held_snap.len(), 1);
+        assert!(Arc::ptr_eq(&held_snap[0].0, &b));
+        assert_eq!((held_snap[0].1, held_snap[0].2), (0, 64));
+
+        // While a consumer still holds an earlier `Arc` snapshot, removing `b`
+        // detaches cleanly without disturbing `held_snap`.
+        assert!(set.remove(&b, 0, 64));
+        assert_eq!(held_snap.len(), 1);
+        assert!(Arc::ptr_eq(&held_snap[0].0, &b));
+        assert!(set.snapshot().is_empty());
+        assert_eq!(Arc::strong_count(&b), 2);
+        drop(held_snap);
+        assert_eq!(Arc::strong_count(&b), 1);
     }
 }
