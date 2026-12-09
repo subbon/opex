@@ -1498,6 +1498,7 @@ const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
 /// The menu's hold ended: opens the world-load window ([`in_world_load`]).
 /// The clock is read only with `LARP_KEEP_WORLD_LOAD=1`.
 fn note_hold_ended() {
+    crate::cpus::WARM_OVER.store(true, Ordering::Relaxed);
     if keep_world_load() {
         HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     }
@@ -2258,6 +2259,7 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let (steady, while_held, in_play) = worker_count();
+        crate::cpus::bulk_pool("pipeline makers", while_held);
         for i in 0..while_held {
             let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
             if let Some(stack) = worker_stack() {
@@ -2273,6 +2275,8 @@ fn workers() -> bool {
                         _ => (&spare.0, &spare.1),
                     };
                     let mut raised: Option<bool> = None;
+                    // `LARP_BULK_CORES`: off a hybrid PC's fast cores.
+                    crate::cpus::bulk_thread("pipeline makers");
                     loop {
                         if leaves(i, steady, holding_input()) {
                             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
@@ -2285,6 +2289,7 @@ fn workers() -> bool {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
                         };
+                        crate::cpus::bulk_thread("pipeline makers");
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then

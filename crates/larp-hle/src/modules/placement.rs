@@ -472,21 +472,10 @@ pub fn record_reserve_mask() -> Option<usize> {
     recordside::live_mask(recordside::Class::Render)
 }
 
-/// A hybrid host's slow cores within the process's processors.
+/// A hybrid host's slow cores within the process's processors
+/// (`larp_gpu::cpus::slow_cores`; `LARP_BULK_CORES` binds the bulk workers there).
 fn slow_cores() -> Option<usize> {
-    static SLOW: OnceLock<Option<usize>> = OnceLock::new();
-    *SLOW.get_or_init(|| {
-        let cores = classed_cores().ok()?;
-        let fastest = cores.iter().map(|core| core.0).max()?;
-        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
-        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
-        let (mut allowed, mut system) = (0usize, 0usize);
-        if get(process, &mut allowed, &mut system) == 0 {
-            return None;
-        }
-        let slow = cores.iter().filter(|core| core.0 != fastest).fold(0, |mask, core| mask | core.1) as usize & allowed;
-        (slow != 0 && slow != allowed).then_some(slow)
-    })
+    larp_gpu::cpus::slow_cores()
 }
 
 /// The report's line, when threads were bound since the last one.

@@ -863,7 +863,10 @@ fn send(job: Job) -> bool {
                 use windows::Win32::System::Threading::*;
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
+            // `LARP_BULK_CORES`: off a hybrid PC's fast cores.
+            crate::cpus::bulk_pool("pipeline blob writer", 1);
             for job in jobs {
+                crate::cpus::bulk_thread("pipeline blob writer");
                 match job {
                     Job::Entry { dir, pending, name, blob, replace } => {
                         write(&dir, &name, &blob, replace);
