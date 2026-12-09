@@ -3502,11 +3502,6 @@ fn sampler_in_views(view: &View, place: &'static str) -> bool {
     true
 }
 
-/// Makes the host descriptor for `view` at `at`: the host resource it
-/// views, and for a raw buffer view the bytes by which it begins before
-/// the title's view (`raw_window`; 0 for any other view), which the slot's
-/// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
-/// or `None` if it cannot.
 /// `LARP_BUFFER_AHEAD`: the title buffer range [`make`] fetches the copy of
 /// for a buffer view (the same asks: a constant view's, a buffer object's
 /// bytes, a placed buffer view's extent).
@@ -3525,6 +3520,11 @@ fn ahead_range(view: &View) -> Option<(u64, u64)> {
     }
 }
 
+/// Makes the host descriptor for `view` at `at`: the host resource it
+/// views, and for a raw buffer view the bytes by which it begins before
+/// the title's view (`raw_window`; 0 for any other view), which the slot's
+/// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
+/// or `None` if it cannot.
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
     let host = host()?;
     let device = &host.device;
@@ -4351,6 +4351,21 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffer_ahead_keeps_the_constant_views_exact_byte_range() {
+        assert_eq!(ahead_range(&View::Constant(0x1000, 193)), Some((0x1000, 193)));
+        assert_eq!(ahead_range(&View::Constant(0, 0)), Some((0, 0)));
+    }
+
+    #[test]
+    fn buffer_ahead_ignores_sampler_and_placed_texture_views() {
+        assert_eq!(ahead_range(&View::Sampler([0; 13])), None);
+        assert_eq!(ahead_range(&View::ConsoleSampler([0; 27])), None);
+        let mut resource = [0; 14];
+        resource[0] = 3;
+        assert_eq!(ahead_range(&View::Placed(false, resource, [0; 16])), None);
+    }
 
     #[test]
     fn only_a_view_the_title_made_empty_has_no_elements_on_the_host() {

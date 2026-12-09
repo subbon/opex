@@ -84,8 +84,12 @@ fn mode() -> u8 {
                 },
                 lead_ms()
             );
-            unsafe extern "C" { fn atexit(f: extern "C" fn()) -> i32; }
-            extern "C" fn at_exit() { line(true); }
+            unsafe extern "C" {
+                fn atexit(f: extern "C" fn()) -> i32;
+            }
+            extern "C" fn at_exit() {
+                line(true);
+            }
             // SAFETY: the callback has static lifetime and takes no arguments.
             unsafe { atexit(at_exit) };
             let _ = std::thread::Builder::new().name("larp-bufahead-report".into()).spawn(|| {
