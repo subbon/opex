@@ -72,6 +72,15 @@ debug = "line-tables-only"
 # `larp-gpu`, and without this nothing is inlined over that line.
 lto = "thin"
 
+# The fastest build for one machine (`cargo build --profile fast -p larp`):
+# release with fat LTO and one codegen unit. Pair it with
+# RUSTFLAGS="-C target-cpu=x86-64-v3" (AVX2/FMA/BMI2, Haswell+/Zen+) for a
+# binary that runs only on such CPUs. From larpcity/larp PR #644.
+[profile.fast]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
