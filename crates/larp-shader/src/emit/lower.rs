@@ -8888,29 +8888,11 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            let mut raw = Vec::new();
-            for k in 0..count {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    b,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
-            }
+            let raw: Vec<(V, V)> = self
+                .raw_load_dwords(h, addr, count, shift)
+                .into_iter()
+                .map(|x| (x, zero))
+                .collect();
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
             let at = self.begin_guarded(Some(other));
@@ -8933,25 +8915,7 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            for k in 0..count {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
+            for (k, x) in self.raw_load_dwords(h, addr, count, shift).into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -8969,10 +8933,10 @@ impl<'a> Lower<'a> {
         let end = constant.map(|base| base.saturating_add(4 * count));
         if let Some((h, at)) = self.table_constants(src, end)? {
             self.note_constants(src, end);
-            let mut rows: HashMap<u32, V> = HashMap::new();
-            for k in 0..count {
-                let x = match constant {
-                    Some(base) => {
+            match constant {
+                Some(base) => {
+                    let mut rows: HashMap<u32, V> = HashMap::new();
+                    for k in 0..count {
                         let byte = base + 4 * k;
                         let row = match rows.get(&(byte >> 4)) {
                             Some(&r) => r,
@@ -8983,15 +8947,15 @@ impl<'a> Lower<'a> {
                             }
                         };
                         let x = self.s.m.extract(c, row, (byte >> 2) & 3);
-                        self.as_int(x)
+                        let x = self.as_int(x);
+                        self.write(inst, Reg::S(code + k as u8), x, None);
                     }
-                    None => {
-                        let off = self.s.m.i32(4 * k);
-                        let a = self.s.m.bin(c, Bin::Add, addr, off);
-                        self.constants_dword(h, at, a)
+                }
+                None => {
+                    for (k, x) in self.constants_dwords(h, at, addr, count).into_iter().enumerate() {
+                        self.write(inst, Reg::S(code + k as u8), x, None);
                     }
-                };
-                self.write(inst, Reg::S(code + k as u8), x, None);
+                }
             }
             return Ok(());
         }
@@ -10233,9 +10197,61 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// Loads `count` consecutive dwords from raw buffer `h` starting at byte
+    /// offset `addr`, batched into up to 4-dword (`mask=15`) vector loads.
+    /// When `shift` is `Some(s)`, each chunk's byte offset is adjusted with
+    /// [`Self::shifted`].
+    fn raw_load_dwords(&mut self, h: V, addr: V, count: u32, shift: Option<V>) -> Vec<V> {
+        let b = self.cur;
+        let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let mut out = Vec::with_capacity(count as usize);
+        let mut k = 0;
+        while k < count {
+            let n = (count - k).min(4);
+            let a = if k == 0 {
+                addr
+            } else {
+                let off = self.s.m.i32(4 * k);
+                self.s.m.bin(b, Bin::Add, addr, off)
+            };
+            let a = match shift {
+                Some(s) => self.shifted(a, s),
+                None => a,
+            };
+            let mask = self.s.m.i8((1u8 << n) - 1);
+            let r = self.s.op(
+                b,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, a, u, mask, al],
+            );
+            for j in 0..n {
+                let x = self.s.m.extract(b, r, j);
+                out.push(self.as_int(x));
+            }
+            k += n;
+        }
+        out
+    }
+
+    /// `count` consecutive dwords at the computed byte `addr` (taken down to a
+    /// dword's start once, as constant buffer rows are read) of the constants
+    /// at byte `at` of raw buffer `h` ([`Self::table_constants`]), batched into
+    /// up to 4-dword vector loads.
+    fn constants_dwords(&mut self, h: V, at: V, addr: V, count: u32) -> Vec<V> {
+        let c = self.cur;
+        let whole = self.s.m.i32(!3);
+        let aligned = self.s.m.bin(c, Bin::And, addr, whole);
+        let base = self.s.m.bin(c, Bin::Add, at, aligned);
+        self.raw_load_dwords(h, base, count, None)
+    }
+
     /// The dword at the computed byte `a` (taken down to a dword's start,
     /// as a constant buffer's rows are read) of the constants at byte `at`
     /// of raw buffer `h` ([`Self::table_constants`]).
+    #[allow(dead_code)]
     fn constants_dword(&mut self, h: V, at: V, a: V) -> V {
         let c = self.cur;
         let whole = self.s.m.i32(!3);
@@ -14673,14 +14689,17 @@ impl<'a> Lower<'a> {
                 Some((h, _)) => h,
                 None => self.handle(site, src, false, (13, 0x1_0000))?,
             };
-            for k in 0..count {
-                let four = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, byte, four);
-                let x = match placed {
-                    Some((_, at)) => self.constants_dword(h, at, a),
-                    None => self.cbuffer_dword(h, a),
-                };
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            if let Some((_, at)) = placed {
+                for (k, x) in self.constants_dwords(h, at, byte, count).into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
+            } else {
+                for k in 0..count {
+                    let four = self.s.m.i32(4 * k);
+                    let a = self.s.m.bin(c, Bin::Add, byte, four);
+                    let x = self.cbuffer_dword(h, a);
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
             }
             return Ok(());
         }
@@ -17167,5 +17186,155 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+}
+
+#[cfg(test)]
+mod raw_load_batch_tests {
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+
+    const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            125 << 25,
+        ]
+    }
+
+    const fn s_buffer_load(op: u32, dst: u8, base: u8, soff: u8, byte_off: u32) -> [u32; 2] {
+        [
+            0x3D << 26 | op << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            (soff as u32) << 25 | (byte_off & 0x1F_FFFF),
+        ]
+    }
+
+    const fn v_mov_b32(vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | 0x01 << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+
+    fn lower_smem_cs(kind: ResourceType, op: u32, count: u8, dynamic: bool) -> Vec<u8> {
+        // s0: root constant (dynamic byte offset)
+        // s2: UAV output table -> s[8:11]
+        // s4: input buffer table (Srv or Cbv) -> s[12:15]
+        let mut words = vec![s_mov_b32(3, 0x80), s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 2));
+        words.extend_from_slice(&s_load_dwordx4(12, 4));
+        let soff = if dynamic { 0 } else { 125 };
+        words.extend_from_slice(&s_buffer_load(op, 16, 12, soff, 16));
+        for k in 0..count {
+            words.push(v_mov_b32(k + 1, (16 + k) as u16));
+            words.extend_from_slice(&buffer_store_dword(k + 1, 8, u16::from(k) * 4));
+        }
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 12,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 2,
+                    slot: 1,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 2,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 2,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 2,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+        .dxil
+    }
+
+    #[test]
+    fn batched_scalar_buffer_loads_validate() {
+        let mut validator = super::super::validator::Validator::load(None).ok();
+        for (kind, dynamic) in [
+            (ResourceType::Srv, false),
+            (ResourceType::Srv, true),
+            (ResourceType::Cbv, true),
+        ] {
+            for (op, count) in [(0x09, 2u8), (0x0a, 4u8), (0x0b, 8u8)] {
+                let mut dxil = lower_smem_cs(kind, op, count, dynamic);
+                if let Some(v) = validator.as_mut() {
+                    v.validate(&mut dxil).unwrap_or_else(|e| {
+                        panic!("DXIL validation failed for kind={kind:?} dynamic={dynamic} count={count}: {e}")
+                    });
+                }
+            }
+        }
     }
 }
