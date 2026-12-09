@@ -513,7 +513,20 @@ pub(crate) struct State {
     recycled_clean: bool,
     /// Cached `(list_id, HEAP_STRUCTURES_GEN)` for `rt::heap_structures_cached`.
     rt_heap_ok: (u64, u64),
+    /// `HostList::id` for which `kept_ptrs`, `noted_pipelines`, and `kept_unk` apply.
+    kept_list: u64,
+    /// Raw COM pointers already kept on `kept_list`.
+    kept_ptrs: crate::host::FastSet<usize>,
+    /// PSO raw pointers whose name has already been recorded on `kept_list`.
+    noted_pipelines: crate::host::FastSet<usize>,
+    /// Buffered free-threaded `IUnknown` holds flushed via `HostList::keep_batch`.
+    kept_unk: Vec<KeptUnk>,
 }
+
+/// Free-threaded D3D12 `IUnknown` hold buffered on `State` until list close/cut.
+pub(crate) struct KeptUnk(pub(crate) usize, pub(crate) windows::core::IUnknown);
+// SAFETY: D3D12 PSO and root-signature COM interfaces are free-threaded.
+unsafe impl Send for KeptUnk {}
 
 /// What a recording of the vertex buffers or the index buffer on a host list
 /// rests on, beside the title's own set calls (which empty the note): the
@@ -2585,6 +2598,25 @@ impl State {
     pub(crate) fn clear_for_recycle(&mut self) {
         self.clear();
         self.recycled_clean = true;
+    /// Flushes buffered COM holds into `list`'s deferred holds under one lock
+    /// before `list` is checked for `untouched()` or closed.
+    pub(crate) fn flush_kept(&mut self, list: &HostList) {
+        if self.kept_list == list.id() && !self.kept_unk.is_empty() {
+            list.keep_batch(&mut self.kept_unk);
+        }
+    }
+
+    #[inline]
+    fn keep_unk(&mut self, list: &HostList, id: usize, unk: Option<&windows::core::IUnknown>) {
+        if self.kept_ptrs.insert(id)
+            && let Some(unk) = unk
+        {
+            if self.kept_list == list.id() {
+                self.kept_unk.push(KeptUnk(id, unk.clone()));
+            } else {
+                list.keep(unk);
+            }
+        }
     }
 
     /// What dropping it and taking `State::default()` did, keeping the
@@ -2656,6 +2688,10 @@ impl State {
             input_copies,
             recycled_clean,
             rt_heap_ok,
+            kept_list,
+            kept_ptrs,
+            noted_pipelines,
+            kept_unk,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2731,6 +2767,10 @@ impl State {
         input_copies.reuse();
         *recycled_clean = false;
         *rt_heap_ok = (0, 0);
+        *kept_list = 0;
+        kept_ptrs.clear();
+        noted_pipelines.clear();
+        kept_unk.reuse();
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -3633,16 +3673,25 @@ impl State {
                 }
             }
         });
+        let list_id = list.id();
+        if self.kept_list != list_id {
+            self.kept_list = list_id;
+            self.kept_ptrs.clear();
+            self.noted_pipelines.clear();
+            self.kept_unk.clear();
+        }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
+            if self.noted_pipelines.insert(self.host_pipeline) {
+                list.used_pipeline(&p.name);
+            }
             // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
+            self.keep_unk(list, root, p.root_unk.as_ref());
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -8713,6 +8762,8 @@ mod tests {
     }
 
     #[test]
+
+    #[test]
     fn recycled_clean_skips_redundant_clear_only_when_untouched() {
         use super::State;
 
@@ -8796,6 +8847,171 @@ mod tests {
             base_dt.as_secs_f64() * 1e9 / ITERS as f64,
             opt_dt.as_secs_f64() * 1e6,
             opt_dt.as_secs_f64() * 1e9 / ITERS as f64,
+    fn keep_batch_state_tracking_dedups_and_resets_cleanly() {
+        use super::State;
+
+        let mut state = Box::<State>::default();
+        state.kept_list = 42;
+        assert!(state.noted_pipelines.insert(0x1000));
+        assert!(!state.noted_pipelines.insert(0x1000));
+        assert!(state.kept_ptrs.insert(0x1000));
+        assert!(state.kept_ptrs.insert(0x2000));
+        assert!(!state.kept_ptrs.insert(0x1000));
+
+        // `clear()` must reset `kept_list` and clear tracking sets cleanly.
+        state.clear();
+        assert_eq!(state.kept_list, 0);
+        assert!(state.kept_ptrs.is_empty());
+        assert!(state.noted_pipelines.is_empty());
+        assert!(state.kept_unk.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 device; tests & benchmarks keep_batch + pre-cast IUnknown in release"]
+    fn bench_keep_batch_vs_per_draw_keep() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D_ROOT_SIGNATURE_VERSION_1, D3D12_ROOT_SIGNATURE_DESC, D3D12_ROOT_SIGNATURE_FLAG_NONE,
+            D3D12SerializeRootSignature, ID3D12RootSignature,
+        };
+        use windows::core::Interface;
+        use super::{HostList, State};
+
+        let host = crate::host::host().expect("D3D12 device");
+        let make_root = |shader_reg: u32| -> ID3D12RootSignature {
+            use windows::Win32::Graphics::Direct3D12::{
+                D3D12_ROOT_CONSTANTS, D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0,
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_SHADER_VISIBILITY_ALL,
+            };
+            let param = D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: shader_reg,
+                        RegisterSpace: 0,
+                        Num32BitValues: 1,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            };
+            let desc = D3D12_ROOT_SIGNATURE_DESC {
+                NumParameters: 1,
+                pParameters: &param,
+                NumStaticSamplers: 0,
+                pStaticSamplers: std::ptr::null(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+            };
+            let mut blob: Option<ID3DBlob> = None;
+            unsafe { D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None) }
+                .expect("serialize root signature");
+            let blob = blob.expect("root signature blob");
+            let bytes = unsafe {
+                std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+            };
+            unsafe { host.device.CreateRootSignature(0, bytes) }.expect("CreateRootSignature")
+        };
+
+        const PIPES: usize = 32;
+        const SWITCHES: usize = 2_000;
+        const ROUNDS: usize = 10;
+
+        struct FakePipe {
+            pso: ID3D12RootSignature,
+            root: ID3D12RootSignature,
+            pso_unk: Option<windows::core::IUnknown>,
+            root_unk: Option<windows::core::IUnknown>,
+            name: String,
+        }
+
+        let pipes: Vec<FakePipe> = (0..PIPES)
+            .map(|i| {
+                let pso = make_root((i * 2) as u32);
+                let root = make_root((i * 2 + 1) as u32);
+                let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
+                let root_unk = root.cast::<windows::core::IUnknown>().ok();
+                FakePipe { pso, root, pso_unk, root_unk, name: format!("pipe_{i}") }
+            })
+            .collect();
+
+        // Correctness: keep_unk buffers until flush_kept and registers every distinct COM ptr.
+        {
+            let list_check: HostList = host.new_list().expect("check list");
+            let other_list: HostList = host.new_list().expect("other list");
+            let mut st = Box::<State>::default();
+            st.kept_list = list_check.id();
+            for p in &pipes {
+                st.keep_unk(&list_check, p.pso.as_raw() as usize, p.pso_unk.as_ref());
+                st.keep_unk(&list_check, p.root.as_raw() as usize, p.root_unk.as_ref());
+                st.keep_unk(&list_check, p.pso.as_raw() as usize, p.pso_unk.as_ref());
+            }
+            assert_eq!(st.kept_unk.len(), PIPES * 2);
+            // Flushing with mismatched list must not consume `kept_unk`.
+            st.flush_kept(&other_list);
+            assert_eq!(st.kept_unk.len(), PIPES * 2);
+            st.flush_kept(&list_check);
+            assert!(st.kept_unk.is_empty());
+            for p in &pipes {
+                assert!(list_check.kept_for_test(&p.pso));
+                assert!(list_check.kept_for_test(&p.root));
+            }
+        }
+
+        let base_lists: Vec<HostList> = (0..ROUNDS).map(|_| host.new_list().expect("base list")).collect();
+        let opt_lists: Vec<HostList> = (0..ROUNDS).map(|_| host.new_list().expect("opt list")).collect();
+        let mut base_dt = std::time::Duration::ZERO;
+        let mut opt_dt = std::time::Duration::ZERO;
+        let mut st = Box::<State>::default();
+
+        for (list_base, list_opt) in base_lists.iter().zip(opt_lists.iter()) {
+            let mut host_pipe = 0usize;
+            let t0 = Instant::now();
+            for i in 0..SWITCHES {
+                let p = &pipes[i & (PIPES - 1)];
+                let pso_id = p.pso.as_raw() as usize;
+                if host_pipe != pso_id {
+                    host_pipe = pso_id;
+                    list_base.used_pipeline(&p.name);
+                    list_base.keep(&p.pso);
+                    list_base.keep(&p.root);
+                }
+            }
+            base_dt += t0.elapsed();
+            black_box(host_pipe);
+
+            let mut host_pipe_opt = 0usize;
+            let t1 = Instant::now();
+            let list_id = list_opt.id();
+            if st.kept_list != list_id {
+                st.kept_list = list_id;
+                st.kept_ptrs.clear();
+                st.noted_pipelines.clear();
+                st.kept_unk.clear();
+            }
+            for i in 0..SWITCHES {
+                let p = &pipes[i & (PIPES - 1)];
+                let pso_id = p.pso.as_raw() as usize;
+                if host_pipe_opt != pso_id {
+                    host_pipe_opt = pso_id;
+                    if st.noted_pipelines.insert(pso_id) {
+                        list_opt.used_pipeline(&p.name);
+                    }
+                    st.keep_unk(list_opt, pso_id, p.pso_unk.as_ref());
+                    st.keep_unk(list_opt, p.root.as_raw() as usize, p.root_unk.as_ref());
+                }
+            }
+            st.flush_kept(list_opt);
+            opt_dt += t1.elapsed();
+            black_box(host_pipe_opt);
+        }
+
+        eprintln!(
+            "keep_batch benchmark ({SWITCHES} switches across {PIPES} pipes, {ROUNDS} rounds): baseline={:.2} us/list ({:.1} ns/switch) | keep_batch={:.2} us/list ({:.1} ns/switch)",
+            base_dt.as_secs_f64() * 1e6 / ROUNDS as f64,
+            base_dt.as_secs_f64() * 1e9 / (ROUNDS * SWITCHES) as f64,
+            opt_dt.as_secs_f64() * 1e6 / ROUNDS as f64,
+            opt_dt.as_secs_f64() * 1e9 / (ROUNDS * SWITCHES) as f64,
         );
     }
 }
