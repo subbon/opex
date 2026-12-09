@@ -119,7 +119,11 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
     // The table constant views read as root SRVs, best first: the first `keep`.
-    let mut candidates = if LISTS.get() { Vec::new() } else { direct_candidates(parts, &fixed.scalar) };
+    let mut candidates = if LISTS.get() || !super::root_cbv_srv_enabled() {
+        Vec::new()
+    } else {
+        direct_candidates(parts, &fixed.scalar)
+    };
     #[cfg(test)]
     candidates.splice(0..0, FORCED_DIRECT.take());
     let mut keep = candidates.len().min(usize::from(super::shader::MAX_DIRECT_SLOTS));
