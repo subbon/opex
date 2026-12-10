@@ -2565,6 +2565,37 @@ pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`f16_rtz_native`] on or off, whatever the environment and host.
+    static TEST_F16_RTZ_NATIVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_f16_rtz_native(on: Option<bool>) -> Option<bool> {
+    TEST_F16_RTZ_NATIVE.replace(on)
+}
+
+/// Whether f32 -> f16 conversions rounded toward zero (`v_cvt_pkrtz_f16_f32`, and
+/// 16-bit results where MODE says toward zero) use the host's own
+/// `dx.op.legacyF32ToF16` instead of ~25 integer instructions on the bits
+/// (`LARP_F16_RTZ_NATIVE=1` or `on`; off by default; NVIDIA only). D3D lets
+/// `f32tof16` round toward zero and NVIDIA's does; a NaN's payload is put back as the
+/// bit path keeps it. One of [`crate::SWITCHES`].
+pub fn f16_rtz_native() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_F16_RTZ_NATIVE.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("LARP_F16_RTZ_NATIVE").is_ok_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("on")
+        })
+    }) && host_nvidia()
+}
+
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
 /// stages of a graphics pipeline (`super::shader::USER_ZERO`); compute programs and other
 /// GPUs read their rows as before.
@@ -5539,6 +5570,31 @@ impl<'a> Lower<'a> {
         self.as_float(rb)
     }
 
+    /// [`Self::f16_bits`] toward zero by the host's `legacyF32ToF16` ([`f16_rtz_native`]).
+    fn f16_bits_rtz_native(&mut self, f: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let r = self.s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+        // The host's conversion makes every NaN one NaN; the bit path keeps the sign
+        // and the top of the payload, quieted (as RDNA2 converts).
+        let x = self.as_int(f);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k13, k16) = (k(self, 13), k(self, 16));
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let m = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, t, m);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        let infinity = k(self, 0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let nan = self.s.m.bin(c, Bin::Or, nan, sign);
+        self.s.m.select(c, is_nan, nan, r)
+    }
+
     /// `f` narrowed to an f16 in the low bits as the console's 16-bit float results are:
     /// rounded as MODE's field for them says at this point ([`round16`]), toward zero
     /// where the program set that (the title does around its 16-bit interpolation), else
@@ -5581,6 +5637,9 @@ impl<'a> Lower<'a> {
             // The nearest-even branches below are kept as the reference this
             // conversion-free form must match; `rne_tests` compares them.
             return self.f16_bits_rne(f);
+        }
+        if f16_rtz_native() {
+            return self.f16_bits_rtz_native(f);
         }
         let c = self.cur;
         let x = self.as_int(f);
