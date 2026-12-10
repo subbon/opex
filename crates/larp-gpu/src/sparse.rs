@@ -265,6 +265,11 @@ pub(crate) fn whole(class: Class) {
     WHOLE[class as usize].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Whether `class` can use reserved (sparse) buffers on the host device.
+pub(crate) fn supported(class: Class) -> bool {
+    crate::host::host().is_some_and(|host| tier(&host.device) >= class.tier())
+}
+
 /// Round a non-empty byte width up to whole chunks without overflowing.
 fn round_up_to_chunk(size: u64, chunk: u64) -> Option<u64> {
     if chunk == 0 {

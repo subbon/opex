@@ -242,10 +242,12 @@ impl Piece {
 const GEOMETRY_SLAB_MIN_MB: u64 = 32;
 const GEOMETRY_SLAB_MAX_MB: u64 = LARGE >> 20;
 
-/// Optional override for the committed size of each large streamed-geometry
-/// buffer (`LARP_GEOMETRY_SLAB_MB`), in MiB (`32..=256`, rounded down to a
-/// multiple of `CHUNK` = 4 MiB). Strictly default-OFF (`LARGE` = 256 MiB)
-/// when unset, `0`, or invalid. Address-range slot stride stays `LARGE`.
+/// Optional override for the committed size of each **non-sparse** large
+/// streamed-geometry buffer (`LARP_GEOMETRY_SLAB_MB`), in MiB (`32..=256`,
+/// rounded down to a multiple of `CHUNK` = 4 MiB). Strictly default-OFF
+/// (`LARGE` = 256 MiB) when unset, `0`, or invalid. Address-range slot stride
+/// stays `LARGE`, and Tier-2 sparse-capable devices keep full `LARGE`
+/// reservations and `LARGE / 2` `own` thresholds unchanged ([`slab_policy`]).
 fn parse_geometry_slab_bytes(value: Option<&str>) -> (u64, bool) {
     let Some(s) = value.map(str::trim).filter(|s| !s.is_empty()) else {
         return (LARGE, false);
@@ -302,6 +304,16 @@ fn geometry_reclaim_empty() -> bool {
     })
 }
 
+/// Effective `(slab_bytes, own_threshold)` for [`State::room`].
+/// When the host device supports sparse geometry reservations, keep `LARGE`
+/// and `LARGE / 2` regardless of `LARP_GEOMETRY_SLAB_MB` so sparse-capable
+/// adapters do not waste address-range slots or push `> slab / 2` pieces into
+/// whole-committed `own` buffers.
+fn slab_policy(sparse_geometry: bool, configured_slab: u64) -> (u64, u64) {
+    let slab = if sparse_geometry { LARGE } else { configured_slab };
+    (slab, slab / 2)
+}
+
 fn slab_units(bytes: u64) -> u32 {
     ((bytes.saturating_sub(TAIL)) / UNIT) as u32
 }
@@ -325,6 +337,38 @@ where
     }
     empty.sort_unstable();
     empty.split_off(1)
+}
+
+/// Pops all resting entries whose release fence has completed (`fence <= finished`).
+fn drain_settled<T>(resting: &mut VecDeque<(u64, T)>, finished: u64) -> Vec<T> {
+    let mut settled = Vec::new();
+    while resting.front().is_some_and(|r| r.0 <= finished) {
+        if let Some((_, item)) = resting.pop_front() {
+            settled.push(item);
+        }
+    }
+    settled
+}
+
+/// Returns excess completely-empty non-sparse slab slots eligible for reclaim
+/// after units have settled, keeping one warm spare and never reclaiming sparse
+/// reservations.
+fn reclaimable_empty_slabs<'a, I>(
+    units_settled: bool,
+    reclaim_enabled: bool,
+    slabs: I,
+) -> Vec<u32>
+where
+    I: IntoIterator<Item = (u32, u64, bool, Option<&'a BTreeMap<u32, u32>>)>,
+{
+    if !units_settled || !reclaim_enabled {
+        return Vec::new();
+    }
+    excess_empty_slab_slots(slabs.into_iter().map(|(slot, bytes, is_sparse, free)| {
+        let empty_non_sparse =
+            !is_sparse && free.is_some_and(|f| slab_is_completely_empty(bytes, f));
+        (slot, empty_non_sparse)
+    }))
 }
 
 /// A buffer of pieces: a large one (its free units) or one of its own.
@@ -440,8 +484,7 @@ impl State {
         let finished = crate::host::submissions().1;
         let mut dropped = Vec::new();
         let mut units_settled = false;
-        while self.resting.front().is_some_and(|r| r.0 <= finished) {
-            let Some((_, rest)) = self.resting.pop_front() else { break };
+        for rest in drain_settled(&mut self.resting, finished) {
             add(SETTLED, 1);
             match rest {
                 Rest::Units(slot, first, n, span) => {
@@ -472,30 +515,28 @@ impl State {
                 }
             }
         }
-        if units_settled && geometry_reclaim_empty() {
-            let reclaim = excess_empty_slab_slots(self.buffers.iter().map(|(&slot, b)| {
-                let empty_non_sparse = b.sparse.is_none()
-                    && b.free.as_ref().is_some_and(|free| slab_is_completely_empty(b.bytes, free));
-                (slot, empty_non_sparse)
-            }));
-            for slot in reclaim {
-                if let Some(b) = self.buffers.remove(&slot) {
-                    let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
-                    for s in slot..slot + b.slots {
-                        self.taken[s as usize] = false;
-                        if let Some(e) = shadows.get_mut(s as usize) {
-                            *e = None;
-                        }
+        let reclaim = reclaimable_empty_slabs(
+            units_settled,
+            geometry_reclaim_empty(),
+            self.buffers.iter().map(|(&slot, b)| (slot, b.bytes, b.sparse.is_some(), b.free.as_ref())),
+        );
+        for slot in reclaim {
+            if let Some(b) = self.buffers.remove(&slot) {
+                let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+                for s in slot..slot + b.slots {
+                    self.taken[s as usize] = false;
+                    if let Some(e) = shadows.get_mut(s as usize) {
+                        *e = None;
                     }
-                    let start = slot_address(slot);
-                    crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
-                    tracing::debug!(
-                        slot,
-                        bytes_mb = b.bytes >> 20,
-                        "pieces: reclaimed excess empty non-sparse geometry slab"
-                    );
-                    dropped.push(SettledDrop::Buffer(b));
                 }
+                let start = slot_address(slot);
+                crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
+                tracing::debug!(
+                    slot,
+                    bytes_mb = b.bytes >> 20,
+                    "pieces: reclaimed excess empty non-sparse geometry slab"
+                );
+                dropped.push(SettledDrop::Buffer(b));
             }
         }
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
@@ -586,8 +627,10 @@ impl State {
     /// it holds of a reserved buffer. `None` too (counted with no buffer)
     /// where the card has no memory for a chunk it needs.
     fn room(&mut self, len: u64) -> Option<(u32, u64, Option<crate::sparse::Span>)> {
-        let slab = geometry_slab_bytes();
-        let own = slab / 2;
+        let (slab, own) = slab_policy(
+            crate::sparse::supported(crate::sparse::Class::Geometry),
+            geometry_slab_bytes(),
+        );
         if len > own {
             let size = (len + TAIL).next_multiple_of(1 << 16);
             let slot = self.new_buffer(size.div_ceil(LARGE) as u32, size, false)?;
@@ -1716,6 +1759,79 @@ mod geometry_slab_tests {
         assert_eq!(
             excess_empty_slab_slots([(0, false), (5, true), (1, true), (2, false), (3, true)]),
             vec![3, 5]
+        );
+    }
+
+    #[test]
+    fn slab_policy_keeps_large_when_sparse_and_applies_override_only_to_non_sparse() {
+        // Sparse-capable adapter: LARP_GEOMETRY_SLAB_MB=64 must leave reservation
+        // size at LARGE (256 MiB) and own-buffer threshold at LARGE / 2 (128 MiB).
+        let (configured, overridden) = parse_geometry_slab_bytes(Some("64"));
+        assert!(overridden);
+        assert_eq!(configured, 64 << 20);
+        assert_eq!(slab_policy(true, configured), (LARGE, LARGE / 2));
+
+        // Non-sparse / whole-committed fallback: applies configured 64 MiB slab
+        // and derived 32 MiB own-buffer threshold.
+        assert_eq!(slab_policy(false, configured), (64 << 20, 32 << 20));
+        // Unset default stays (LARGE, LARGE / 2) on both paths.
+        assert_eq!(slab_policy(false, LARGE), (LARGE, LARGE / 2));
+        assert_eq!(slab_policy(true, LARGE), (LARGE, LARGE / 2));
+    }
+
+    #[test]
+    fn fenced_units_prevent_empty_slab_reclaim_until_release_fence_completes() {
+        let slab_bytes = 64 << 20;
+        let total_units = slab_units(slab_bytes);
+        // Slot 0: already empty non-sparse spare.
+        // Slot 1: non-sparse slab holding one released piece still waiting on fence 10.
+        // Slot 2: completely empty sparse reservation (must never be reclaimed here).
+        let mut slabs: BTreeMap<u32, (u64, bool, BTreeMap<u32, u32>)> = BTreeMap::from([
+            (0, (slab_bytes, false, BTreeMap::from([(0, total_units)]))),
+            (1, (slab_bytes, false, BTreeMap::from([(0, total_units)]))),
+            (2, (LARGE, true, BTreeMap::from([(0, slab_units(LARGE))]))),
+        ]);
+        let first = take_units(&mut slabs.get_mut(&1).unwrap().2, 64).unwrap();
+        let mut resting: VecDeque<(u64, (u32, u32, u32))> = VecDeque::from([(10, (1, first, 64))]);
+
+        // Before release fence 10 finishes: nothing settles, slab 1 stays non-empty,
+        // and no slab is reclaimed (even if another slab had settled units).
+        let settled_early = drain_settled(&mut resting, 9);
+        assert!(settled_early.is_empty());
+        assert_eq!(resting.len(), 1);
+        assert!(!slab_is_completely_empty(slab_bytes, &slabs[&1].2));
+        let reclaim_early = reclaimable_empty_slabs(
+            true,
+            true,
+            slabs.iter().map(|(&slot, (bytes, is_sparse, free))| (slot, *bytes, *is_sparse, Some(free))),
+        );
+        assert!(reclaim_early.is_empty());
+
+        // Once release fence 10 finishes: units coalesce back into slab 1; reclaim
+        // keeps slot 0 as the warm spare, skips sparse slot 2, and reclaims slot 1.
+        let settled_now = drain_settled(&mut resting, 10);
+        assert_eq!(settled_now, vec![(1, first, 64)]);
+        for (slot, start, n) in settled_now {
+            give(&mut slabs.get_mut(&slot).unwrap().2, start, n);
+        }
+        assert!(slab_is_completely_empty(slab_bytes, &slabs[&1].2));
+        // With reclaim disabled, nothing is reclaimed.
+        assert!(
+            reclaimable_empty_slabs(
+                true,
+                false,
+                slabs.iter().map(|(&slot, (bytes, is_sparse, free))| (slot, *bytes, *is_sparse, Some(free))),
+            )
+            .is_empty()
+        );
+        // With reclaim enabled, slot 1 is reclaimed while slot 0 stays as the 1 warm spare.
+        assert_eq!(
+            reclaimable_empty_slabs(
+                true,
+                true,
+                slabs.iter().map(|(&slot, (bytes, is_sparse, free))| (slot, *bytes, *is_sparse, Some(free))),
+            ),
+            vec![1]
         );
     }
 }
