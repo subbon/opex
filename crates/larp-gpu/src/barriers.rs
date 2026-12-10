@@ -88,6 +88,13 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+mod loom;
+pub(crate) use loom::ListState as LoomState;
+pub(crate) use loom::{
+    dispatch as loom_dispatch, flush as loom_flush, on as loom_on, opened as loom_opened, second as loom_second,
+    work as loom_work,
+};
+
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
@@ -98,6 +105,7 @@ pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
+const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
@@ -1017,6 +1025,7 @@ impl Wait {
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
+    loom::work(list);
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     {
@@ -1109,8 +1118,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             if read.zeroed.is_empty() {
-                record(&list.list7, &read.kept, &read.textures);
+                if !loom::title(list, &mut read.kept, &mut read.textures, !read.twins.is_empty()) {
+                    record(&list.list7, &read.kept, &read.textures);
+                }
             } else {
+                loom::work(list);
                 zero_textures(list, read);
             }
             #[cfg(feature = "diagnostics")]
@@ -1296,6 +1308,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
+    loom::work(list);
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);

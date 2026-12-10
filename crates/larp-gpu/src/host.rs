@@ -3419,6 +3419,8 @@ pub(crate) struct HostList {
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
     pub(crate) list7: ID3D12GraphicsCommandList7,
+    /// Title barrier Loom state (`crate::barriers::loom`).
+    pub(crate) loom: crate::barriers::LoomState,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -8003,6 +8005,7 @@ impl Host {
             Ok(HostList {
                 list,
                 list7,
+                loom: Default::default(),
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
@@ -12047,6 +12050,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        crate::barriers::loom_work(self);
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -12101,6 +12105,7 @@ impl HostList {
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+        crate::barriers::loom_opened(self);
     }
 
     /// Once the list's last submission finished, with the list closed: what
@@ -15145,6 +15150,7 @@ impl Meter {
         // Copies in the card's memory (`crate::shadow::cards`).
         let card = crate::shadow::card_stats();
         crate::drivercache::second();
+        crate::barriers::loom_second(frames);
         #[cfg(feature = "diagnostics")]
         let slow = crate::watch::slow_asks();
         // Over the same frames as the counts above.
@@ -19632,6 +19638,7 @@ pub(crate) mod pix_test_support {
         let host_list = HostList {
             list,
             list7,
+            loom: Default::default(),
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),
