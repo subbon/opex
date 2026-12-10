@@ -1501,6 +1501,44 @@ mod tests {
             NvidiaShadowPolicy::UseO3
         );
     }
+
+    #[test]
+    fn compact_structured_o3_bypasses_blackwell_od_fallback_at_ceiling() {
+        const H: &str = "191ecaed66eea3b1";
+        let at_ceiling = super::STRUCTURED_O3_MAX_BYTES;
+        let above_ceiling = at_ceiling + 1;
+
+        for drv in [61600, 61664, 61714, 62099] {
+            // Compact structured -O3 (<= STRUCTURED_O3_MAX_BYTES) runs directly on Blackwell 616-620,
+            // even when no -Od sidecar is present.
+            assert_eq!(
+                nvidia_shadow_policy(H, "compute", None, Some(drv), true, true, at_ceiling),
+                NvidiaShadowPolicy::UseO3
+            );
+            assert_eq!(
+                nvidia_shadow_policy(H, "compute", None, Some(drv), true, false, at_ceiling),
+                NvidiaShadowPolicy::UseO3
+            );
+            // Any pack above the ceiling keeps the -Od / skip safety guard against ptxas OOM.
+            assert_eq!(
+                nvidia_shadow_policy(H, "compute", None, Some(drv), true, true, above_ceiling),
+                NvidiaShadowPolicy::UseOd
+            );
+            assert_eq!(
+                nvidia_shadow_policy(H, "compute", None, Some(drv), true, false, above_ceiling),
+                NvidiaShadowPolicy::SkipMissingOd
+            );
+            // Explicit user overrides remain honored for compact packs too.
+            assert_eq!(
+                nvidia_shadow_policy(H, "compute", Some("od"), Some(drv), true, true, at_ceiling),
+                NvidiaShadowPolicy::UseOd
+            );
+            assert_eq!(
+                nvidia_shadow_policy(H, "compute", Some("0"), Some(drv), true, true, at_ceiling),
+                NvidiaShadowPolicy::SkipByOverride
+            );
+        }
+    }
 }
 
 #[cfg(test)]
