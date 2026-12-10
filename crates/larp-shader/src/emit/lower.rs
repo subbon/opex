@@ -4825,18 +4825,19 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
-        let places = k(self, MEMORY_FAULTS - 1);
-        let place = self.s.m.bin(c, Bin::URem, page, places);
-        let one = k(self, 1);
-        let place = self.s.m.bin(c, Bin::Add, place, one);
-        let k2 = k(self, 2);
-        let place = self.s.m.bin(c, Bin::Shl, place, k2);
         let faults = self.s.root_uav_handle(SLOT_FAULTS);
         let void = self.s.t.void;
         let mask = self.s.m.i8(1);
         let at = self.begin_guarded(Some(missing));
+        let fc = self.cur;
+        let places = k(self, MEMORY_FAULTS - 1);
+        let place = self.s.m.bin(fc, Bin::URem, page, places);
+        let one = k(self, 1);
+        let place = self.s.m.bin(fc, Bin::Add, place, one);
+        let k2 = k(self, 2);
+        let place = self.s.m.bin(fc, Bin::Shl, place, k2);
         self.s.op(
-            self.cur,
+            fc,
             "rawBufferStore.i32",
             Attr::NoUnwind,
             void,
@@ -17307,6 +17308,61 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    #[test]
+    fn memory_fault_ring_urem_is_hoisted_into_cold_missing_page_branch() {
+        // FLAT (0x37) seg=2 (GLOBAL, bits 15:14), op=0x0C (load_dword), saddr=0x7D (NULL/off):
+        // global_load_dword v0, v[1:2], off
+        let global_load: [u32; 2] = [0x37 << 26 | 0x0C << 18 | 2 << 14, 0x7D << 16 | 1];
+        let mut dxil = emit_image_load_cs(&global_load);
+        #[cfg(windows)]
+        if let Some(path) = crate::emit::validator::Validator::default_path()
+            && let Ok(mut val) = crate::emit::validator::Validator::load(Some(&path))
+        {
+            assert!(val.validate(&mut dxil).is_ok(), "hoisted memory() DXIL must validate");
+        }
+
+        // Split FUNCTION_BLOCK records by terminators (RET=10, BR=11) into basic blocks
+        // and verify URem (BINOP opcode 5) never appears on the hot non-faulting path.
+        let mut blocks: Vec<(usize, Option<Vec<u64>>)> = vec![(0, None)];
+        dxil_records(&dxil, |blk, code, ops| {
+            if blk != Some(12) {
+                return;
+            }
+            if code == 2 && ops.get(2) == Some(&5) {
+                blocks.last_mut().unwrap().0 += 1;
+            } else if code == 10 || code == 11 {
+                if code == 11 {
+                    blocks.last_mut().unwrap().1 = Some(ops.to_vec());
+                }
+                blocks.push((0, None));
+            }
+        });
+        // Drop trailing empty sentinel after the final terminator.
+        if blocks.last().is_some_and(|&(u, ref br)| u == 0 && br.is_none()) {
+            blocks.pop();
+        }
+
+        // Entry block (block 0) is the hot path before the conditional branch on `missing`.
+        assert_eq!(blocks[0].0, 0, "hot entry block must contain zero URem: {blocks:?}");
+        // Find the conditional branch [then_bb, else_bb, cond] guarding the cold fault store.
+        let cond_br = blocks[0]
+            .1
+            .as_deref()
+            .expect("entry block must end with conditional branch to cold fault block");
+        assert_eq!(cond_br.len(), 3, "expected conditional branch [then, else, cond]: {cond_br:?}");
+        let (cold_bb, hot_merge_bb) = (cond_br[0] as usize, cond_br[1] as usize);
+        assert_eq!(
+            blocks[cold_bb].0, 1,
+            "cold missing-page block {cold_bb} must contain the fault-ring URem: {blocks:?}"
+        );
+        assert_eq!(
+            blocks[hot_merge_bb].0, 0,
+            "hot non-faulting continuation block {hot_merge_bb} must contain zero URem: {blocks:?}"
+        );
+        let total_urems: usize = blocks.iter().map(|b| b.0).sum();
+        assert_eq!(total_urems, 1, "expected exactly 1 URem total across the shader: {blocks:?}");
     }
 }
 
