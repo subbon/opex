@@ -15161,6 +15161,7 @@ impl Meter {
             // Counts taken only here span the frames since the last logged
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
+            crate::submitahead::line(line_frames);
             self.intervals_line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
