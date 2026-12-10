@@ -1,9 +1,8 @@
 //! Loom: the Atlas package's barrier work on the title's own barriers
-//! (GPL-3.0-or-later, CREDITS.md), each behind its own switch. Since 1.3 RC4
-//! `LARP_COMPUTE_CHAIN_TEX` (which brings the chain with it) and
-//! `LARP_SYNC_AFTER_COMPUTE` are on by default (`=0` turns each off, owner's
-//! RC4 run); `LARP_COMPUTE_CHAIN` alone and `LARP_BARRIER_COALESCE` stay off
-//! unless `=1`.
+//! (GPL-3.0-or-later, CREDITS.md), each behind its own switch. All four stay
+//! opt-in (`=1` / `=on`) by default in Opex after A/B profiling on NVIDIA Ada
+//! Lovelace showed Enhanced Barrier narrowing regressed compute passes by
+//! ~0.7 ms/frame (`+1.16 FPS` faster with Loom off alongside `LARP_SUBMIT_AHEAD`).
 //!
 //! - `LARP_COMPUTE_CHAIN=1` (its C27): a title barrier inside a **compute
 //!   chain** waits for compute work only. A chain starts at a title call one
@@ -53,10 +52,10 @@ fn compute_chain() -> bool {
     *ON.get_or_init(|| switch("LARP_COMPUTE_CHAIN"))
 }
 
-/// `LARP_COMPUTE_CHAIN_TEX` (C32, C33; the chain itself comes with it): on unless `=0`.
+/// `LARP_COMPUTE_CHAIN_TEX=1` (C32, C33; the chain itself comes with it): opt-in.
 fn compute_chain_tex() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch_on("LARP_COMPUTE_CHAIN_TEX"))
+    *ON.get_or_init(|| switch("LARP_COMPUTE_CHAIN_TEX"))
 }
 
 /// `LARP_BARRIER_COALESCE=1` (C34).
@@ -65,10 +64,10 @@ fn barrier_coalesce() -> bool {
     *ON.get_or_init(|| switch("LARP_BARRIER_COALESCE"))
 }
 
-/// `LARP_SYNC_AFTER_COMPUTE` (C41, C42): on unless `=0`.
+/// `LARP_SYNC_AFTER_COMPUTE=1` (C41, C42): opt-in.
 fn sync_after_compute() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch_on("LARP_SYNC_AFTER_COMPUTE"))
+    *ON.get_or_init(|| switch("LARP_SYNC_AFTER_COMPUTE"))
 }
 
 /// Whether any of the four is on (read once; logged once).
@@ -82,7 +81,7 @@ pub(crate) fn on() -> bool {
                 compute_chain_tex = compute_chain_tex(),
                 barrier_coalesce = barrier_coalesce(),
                 sync_after_compute = sync_after_compute(),
-                "barriers: the Atlas package's Loom is on (LARP_COMPUTE_CHAIN_TEX and LARP_SYNC_AFTER_COMPUTE on by default (=0 turns it off); LARP_COMPUTE_CHAIN, LARP_BARRIER_COALESCE on with =1)"
+                "barriers: the Atlas package's Loom is on (opt-in via LARP_COMPUTE_CHAIN, LARP_COMPUTE_CHAIN_TEX, LARP_BARRIER_COALESCE, LARP_SYNC_AFTER_COMPUTE =1)"
             );
         }
         on

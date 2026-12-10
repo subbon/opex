@@ -3782,15 +3782,16 @@ fn give_sizes(
     }
 }
 
-/// `LARP_RT_ENHANCED_BARRIERS` (on by default, `=0` turns it off; from `dilih` 1.3 RC4 / Loom C44):
+/// `LARP_RT_ENHANCED_BARRIERS=1` (opt-in, off by default; from `dilih` 1.3 RC4 / Loom C44):
 /// scopes RT build barriers to compute/build/copy stages without stalling in-flight graphics work.
 fn enhanced_barriers() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::switch_on("LARP_RT_ENHANCED_BARRIERS");
+        let on = std::env::var("LARP_RT_ENHANCED_BARRIERS")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
         if on {
             tracing::info!(
-                "ray tracing: the builds' barriers are scoped enhanced barriers (LARP_RT_ENHANCED_BARRIERS on by default, =0 turns it off)"
+                "ray tracing: the builds' barriers are scoped enhanced barriers (LARP_RT_ENHANCED_BARRIERS=1)"
             );
         }
         on
