@@ -2713,4 +2713,125 @@ mod gpu {
             }
         }
     }
+
+    mod bfe_tests {
+        use super::*;
+        use crate::emit::{HostShader, host};
+
+        const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+            [
+                (0x35 << 26) | ((op as u32 & 0x3FF) << 16) | vdst as u32,
+                ((src2 as u32 & 0x1FF) << 18) | ((src1 as u32 & 0x1FF) << 9) | (src0 as u32 & 0x1FF),
+            ]
+        }
+        const fn sop2(op: u8, sdst: u8, src0: u8, src1: u8) -> u32 {
+            (0x2 << 30)
+                | ((op as u32 & 0x7F) << 23)
+                | ((sdst as u32 & 0x7F) << 16)
+                | ((src1 as u32) << 8)
+                | src0 as u32
+        }
+
+        fn run_both_backends(sh: &HostShader, cases: &[[u32; 4]]) -> Vec<(&'static str, Vec<u32>)> {
+            let _one = host::GPU_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for (warp, label) in [(false, "hardware"), (true, "warp")] {
+                if let Ok(host) = device(warp) {
+                    let res = run(&host, sh, cases, None)
+                        .unwrap_or_else(|e| panic!("{label} dispatch failed: {e}"));
+                    out.push((label, res));
+                }
+            }
+            assert!(!out.is_empty(), "neither hardware nor WARP D3D12 device available");
+            out
+        }
+
+        #[test]
+        fn bfe_ubfe_ibfe_and_sbfe_match_rdna2_on_gpu() {
+            // Test v_bfe_u32 (0x148), v_bfe_i32 (0x149), s_bfe_u32 (0x27), s_bfe_i32 (0x28),
+            // including dynamic and literal src1 forms for s_bfe.
+            let ref_bfe = |a: u32, off: u32, w: u32, signed: bool| -> u32 {
+                let off = off & 31;
+                if w >= 32 {
+                    if signed { ((a as i32) >> off) as u32 } else { a >> off }
+                } else if w == 0 {
+                    0
+                } else if w + off < 32 {
+                    if signed {
+                        (((a << (32 - w - off)) as i32) >> (32 - w)) as u32
+                    } else {
+                        (a << (32 - w - off)) >> (32 - w)
+                    }
+                } else if signed {
+                    ((a as i32) >> off) as u32
+                } else {
+                    a >> off
+                }
+            };
+
+            let cases: Vec<[u32; 4]> = vec![
+                [0xDEAD_BEEF, 0, 8, 0],
+                [0xDEAD_BEEF, 4, 12, 0],
+                [0xDEAD_BEEF, 24, 10, 0], // w + off >= 32, bit31=1
+                [0x7EAD_BEEF, 24, 10, 0], // w + off >= 32, bit31=0
+                [0x8000_0001, 0, 1, 0],
+                [0x8000_0001, 31, 1, 0],
+                [0xABCD_1234, 5, 0, 0],  // w == 0
+                [0xABCD_1234, 3, 31, 0],
+                [0xABCD_1234, 5, 32, 0], // v_bfe wraps 32 -> 0; s_bfe keeps all bits
+                [0xF000_0000, 4, 48, 0], // v_bfe wraps 48 -> 16; s_bfe keeps all bits
+            ];
+
+            // 1. v_bfe_u32 & v_bfe_i32
+            for (op, signed, label) in [(0x148u16, false, "v_bfe_u32"), (0x149u16, true, "v_bfe_i32")] {
+                let body = vop3(op, 0, vgpr(1), vgpr(2), vgpr(3));
+                let sh = build_valu_cs(&body);
+                for (backend, res) in run_both_backends(&sh, &cases) {
+                    for (&[a, off, w, _], &got) in cases.iter().zip(res.iter()) {
+                        let want = ref_bfe(a, off, w & 31, signed);
+                        assert_eq!(got, want, "{label} ({backend}) a={a:#x} off={off} w={w}");
+                    }
+                }
+            }
+
+            // 2. Dynamic s_bfe_u32 & s_bfe_i32 (src1 = (w << 16) | off passed in s1)
+            let s_cases: Vec<[u32; 4]> = cases
+                .iter()
+                .map(|&[a, off, w, _]| [a, (w << 16) | (off & 31), 0, 0])
+                .collect();
+            for (op, signed, label) in [(0x27u8, false, "s_bfe_u32"), (0x28u8, true, "s_bfe_i32")] {
+                let body = [sop2(op, 12, 0, 1), vop1(0x001, 0, sgpr(12))];
+                let sh = build_valu_cs(&body);
+                for (backend, res) in run_both_backends(&sh, &s_cases) {
+                    for (&[a, off, w, _], &got) in cases.iter().zip(res.iter()) {
+                        let want = ref_bfe(a, off, w & 0x7F, signed);
+                        assert_eq!(got, want, "{label} ({backend}) a={a:#x} off={off} w={w}");
+                    }
+                }
+            }
+
+            // 3. Literal-operand s_bfe_u32 & s_bfe_i32 (tests both w < 32 and w >= 32 constant paths)
+            let inputs: Vec<[u32; 4]> = vec![
+                [0xDEAD_BEEF, 0, 0, 0],
+                [0x7EAD_BEEF, 0, 0, 0],
+                [0x8000_0001, 0, 0, 0],
+                [0x0000_0000, 0, 0, 0],
+            ];
+            for (off, w) in [(5u32, 0u32), (24, 10), (5, 32), (4, 48)] {
+                let lit = (w << 16) | (off & 31);
+                for (op, signed, label) in [(0x27u8, false, "s_bfe_u32_lit"), (0x28u8, true, "s_bfe_i32_lit")] {
+                    let body = [sop2(op, 12, 0, 0xFF), lit, vop1(0x001, 0, sgpr(12))];
+                    let sh = build_valu_cs(&body);
+                    for (backend, res) in run_both_backends(&sh, &inputs) {
+                        for (&[a, ..], &got) in inputs.iter().zip(res.iter()) {
+                            let want = ref_bfe(a, off, w, signed);
+                            assert_eq!(got, want, "{label} ({backend}) a={a:#x} off={off} w={w}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
