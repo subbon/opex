@@ -20,8 +20,8 @@ Measured on **Windows 11 x64 + NVIDIA RTX 4070 Ti SUPER 16 GB**, native `2560x14
 | **Stock baseline** | `abba-b1` | 42.657 | — | 22.908 ms | 27.297 ms | Baseline reference |
 | **[Opex v1.0](https://github.com/subbon/opex/releases/tag/opex-v1.0)** | `opex-v1.0` (`3b7f2ffb`) | **46.845** | **+9.8%** | 20.885 ms | 24.513 ms | Native SM 6.2 FP16 lowering (`LARP_FP16_FULL`, upstream [PR #3600](https://github.com/larpcity/larp/pull/3600)), CPU copy/draw fast-paths |
 | **[Opex v2.2](https://github.com/subbon/opex/releases/tag/opex-v2.2)** | `opex-v2.2` (`9fcb6f70`) | **49.478** | **+16.0%** | 19.820 ms | 23.331 ms | Recording priorities, buffer-ahead, AVX2/movsq safecopy, SpanSet & descriptor reuse, CoW BLAS sharing, wave-batched mip barriers, `WaitOnAddress` fence wait, native f32→f16 narrow, in-place `clzero`/`monitorx` patching |
-| **[Opex v2.3](https://github.com/subbon/opex/releases/tag/opex-v2.3)** | `opex` / `opex-v2.3` (`51b84551`) | **50.75** | **+19.0%** | — | — | 4-dword vector `rawBufferLoad` batching (`crates/larp-shader`) |
-| **Opex v2.4 (in testing)** | [`feat/opex-v2`](https://github.com/subbon/opex/tree/feat/opex-v2) | *benchmarking* | — | — | — | Wave32 single-wave mesh shaders, `LARP_F16_RTZ_NATIVE`, DXIL LICM + handle hoisting + CFG simplify + `legacy_mul` fold + masked select elision, Wave32 `keep_old` & `lds_batch`, division-free normalized loads, RayQuery `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` + vectorized `trace_shadow_rays`, `fillclose`/lock-free `hudless`/linear `poolheap` |
+| **[Opex v2.3](https://github.com/subbon/opex/releases/tag/opex-v2.3)** | `opex-v2.3` (`51b84551`) | **50.75** (`18.51 ms` GPU) | **+19.0%** | 19.31 ms | 22.73 ms | 4-dword vector `rawBufferLoad` batching (`crates/larp-shader`) |
+| **[Opex v2.4](https://github.com/subbon/opex/releases/tag/opex-v2.4)** | `opex` / `opex-v2.4` | **54.07–54.48** (`17.72 ms` GPU, **-4.2% GPU**, +7.0% `card` FPS) | **+26.8%** | 18.03–18.31 ms | 20.44–20.55 ms | Wave32 single-wave mesh shaders (`-8%` to `-32.5%` across all 6 mesh passes), `LARP_F16_RTZ_NATIVE`, CFG simplify, float phi retype, bit-exact `legacy_mul` fold, masked select elision (`LARP_SHADER_OPT=639` default, `HOIST`/`LICM` opt-in), Wave32 `keep_old` & `lds_batch`, division-free normalized loads (`norm_scales`), RayQuery `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` + vectorized `trace_shadow_rays`, **-40%** shader translate time |
 
 ---
 
@@ -29,8 +29,8 @@ Measured on **Windows 11 x64 + NVIDIA RTX 4070 Ti SUPER 16 GB**, native `2560x14
 
 | Branch | Purpose |
 |---|---|
-| **[`opex`](https://github.com/subbon/opex/tree/opex)** *(default)* | Latest hardware-verified stable Opex release (**v2.3**) |
-| **[`feat/opex-v2`](https://github.com/subbon/opex/tree/feat/opex-v2)** | Active integration & testing branch (**v2.4**) |
+| **[`opex`](https://github.com/subbon/opex/tree/opex)** *(default)* | Latest hardware-verified stable Opex release (**v2.4**) |
+| **[`feat/opex-v2`](https://github.com/subbon/opex/tree/feat/opex-v2)** | Active integration & testing branch (**v2.5**) |
 | **[`pr/fp16-native-full`](https://github.com/subbon/opex/tree/pr/fp16-native-full)** | Clean upstream branch for [`larpcity/larp#3600`](https://github.com/larpcity/larp/pull/3600) |
 | **[`main`](https://github.com/subbon/opex/tree/main)** | Clean upstream mirror |
 
@@ -44,7 +44,7 @@ All standard `larp` environment variables and CLI commands remain supported (`do
 # Shader compiler & native FP16 optimizations
 $env:LARP_FP16_FULL       = '1'      # Native SM 6.2 FP16 lowering (upstream PR #3600)
 $env:LARP_HOST_FLOAT      = '1'      # NVIDIA native FMax/FMin/med3/legacy_mul fast-paths
-$env:LARP_SHADER_OPT      = '1023'   # Full DXIL optimizer bitmask (127 on v2.3; 1023 on v2.4: +HOIST +LICM +MASKED_SELECT)
+$env:LARP_SHADER_OPT      = '639'    # Default on v2.4 (127 | MASKED_SELECT; HOIST/LICM opt-in via 1023)
 $env:LARP_F16_RTZ_NATIVE  = '1'      # v2.4: native hardware f32->f16 RTZ on NVIDIA
 
 # CPU scheduling & recording

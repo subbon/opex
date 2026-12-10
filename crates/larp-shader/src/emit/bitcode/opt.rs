@@ -97,6 +97,10 @@ pub const MODULE: u32 =
     DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | HOIST | LICM | MASKED_SELECT;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
+/// Default pass mask for Opex (`639 = 127 | MASKED_SELECT`): omits `HOIST` (128)
+/// and `LICM` (256), which raise VGPR pressure on heavy compute shaders on Ada.
+/// Set `LARP_SHADER_OPT=1023` to opt in to `HOIST | LICM`.
+pub const DEFAULT: u32 = ALL & !(HOIST | LICM);
 
 /// Static IEEE-754 properties of an `f32` SSA value for bit-exact
 /// `v_mul_legacy_f32` select folding.
@@ -7571,11 +7575,13 @@ mod tests {
         assert_eq!(LICM, 256);
         assert_eq!(MODULE, 991);
         assert_eq!(ALL, 1023);
+        assert_eq!(DEFAULT, 639);
         assert_eq!(ALL & !(HOIST | LICM | MASKED_SELECT), 127);
         assert_eq!(crate::emit::parse_shader_opt(Some("127")) & LICM, 0);
         assert_eq!(crate::emit::parse_shader_opt(Some("256")), LICM);
         assert_eq!(crate::emit::parse_shader_opt(Some("1023")), ALL);
-        assert_ne!(crate::emit::parse_shader_opt(None) & LICM, 0);
+        assert_eq!(crate::emit::parse_shader_opt(None), DEFAULT);
+        assert_eq!(crate::emit::parse_shader_opt(None) & LICM, 0);
 
         // A/B `127` vs `383` on a hoistable loop: bit off adds no preheader and
         // leaves invariants inside the loop; bit on hoists them.
@@ -7744,7 +7750,8 @@ mod tests {
         assert_eq!((DEAD | FOLD | REUSE | FACTS | LOADS | FIRST | FIXED) & HOIST, 0);
         assert_eq!(MODULE & HOIST, HOIST);
         assert_eq!(ALL, 1023);
-        assert_eq!(crate::emit::parse_shader_opt(None), ALL);
+        assert_eq!(crate::emit::parse_shader_opt(None), DEFAULT);
+        assert_eq!(crate::emit::parse_shader_opt(Some("1023")), ALL);
         assert_eq!(crate::emit::parse_shader_opt(Some("127")), ALL & !(HOIST | LICM | MASKED_SELECT));
         assert_eq!(crate::emit::parse_shader_opt(Some("0x80")), HOIST);
 
@@ -7765,9 +7772,9 @@ mod tests {
         let without = k.m.write();
 
         let (mut k, _, chain) = build();
-        k.m.optimise(crate::emit::parse_shader_opt(None) & MODULE);
+        k.m.optimise(crate::emit::parse_shader_opt(Some("1023")) & MODULE);
         for v in chain {
-            assert_eq!(home(&k.m, v), Some(k.b), "{v:?} must leave the loop by default");
+            assert_eq!(home(&k.m, v), Some(k.b), "{v:?} must leave the loop when HOIST is enabled");
         }
         assert_ne!(k.m.write(), without);
     }
