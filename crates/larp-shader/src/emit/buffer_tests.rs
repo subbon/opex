@@ -184,7 +184,7 @@ mod gpu {
     }
 
     /// VOP2 `op vdst, src0, vsrc1` (`src0`: 0..105 = SGPR, 256..511 = VGPR).
-    const fn vop2(op: u8, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+    const fn vop2_rtz(op: u8, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
         (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
     }
 
@@ -220,7 +220,7 @@ mod gpu {
     /// class of f32.
     #[test]
     fn f16_rtz_native_matches_the_bit_path() {
-        let body = [vop2(0x02f, 0, vgpr(1), 2)];
+        let body = [vop2_rtz(0x02f, 0, vgpr(1), 2)];
         let cases: Vec<[u32; 4]> =
             f16_rtz_cases().chunks(2).map(|p| [p[0], *p.get(1).unwrap_or(&0), 0, 0]).collect();
         let bits = build_valu_cs(&body);

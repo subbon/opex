@@ -5,6 +5,17 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
+/// Filters module optimization passes by host capabilities.
+/// `MASKED_SELECT` stays gated to Wave32 hosts until AMD RDNA Wave64 runtime
+/// A/B validation is completed.
+pub(super) fn effective_module_passes(passes: u32) -> u32 {
+    if super::lower::host_uses_wave32() {
+        passes
+    } else {
+        passes & !super::bitcode::opt::MASKED_SELECT
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
@@ -871,7 +882,7 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let passes = effective_module_passes(super::shader_opt() & super::bitcode::opt::MODULE);
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();
