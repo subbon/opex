@@ -65,6 +65,15 @@ pub(crate) mod seen;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod rings;
 
+/// `LARP_OBJECT_DIRECT` (on by default, `=0` turns it off; Nipeno, PR #289):
+/// an object's copy in card memory the CPU maps, written in place at a write
+/// lock's close where that is as safe as the queued upload it replaces
+/// (`crate::shadow`'s `objdirect`). Read once.
+pub(crate) fn direct_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch_on("LARP_OBJECT_DIRECT"))
+}
+
 /// The heap an object of the class lies in.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(u8)]
