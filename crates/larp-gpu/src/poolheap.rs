@@ -151,6 +151,9 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
 
 /// `object` at `address` ended.
 pub(crate) fn gone(object: usize, address: usize) {
+    if crate::regions::pool_range_of(address).is_none() {
+        return;
+    }
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
     if s.members.get(&address).is_some_and(|m| m.object == object) {
@@ -313,17 +316,22 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         alignment: u64,
         heap: usize,
     }
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-    // SAFETY: a plain query into a structure of the size given.
-    let one_heap = unsafe {
-        host.device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS,
-            (&raw mut options).cast(),
-            size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
-        )
-    }
-    .is_ok()
-        && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
+    static ONE_HEAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let one_heap = *ONE_HEAP.get_or_init(|| {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        // SAFETY: a plain query into a structure of the size given.
+        unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS,
+                (&raw mut options).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
+            )
+        }
+        .is_ok()
+            && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0
+    });
+    let device12: Option<windows::Win32::Graphics::Direct3D12::ID3D12Device12> =
+        windows::core::Interface::cast(&host.device).ok();
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
@@ -347,7 +355,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             }
             // What it takes made castable, where the host says: no less
             // than that.
-            let castable = castable_info(host, &m.desc, &m.casts);
+            let castable = castable_info(device12.as_ref(), &m.desc, &m.casts);
             (
                 info.SizeInBytes.max(castable.map_or(0, |c| c.0)),
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
@@ -355,39 +363,26 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         };
         ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
     }
-    let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
+    let n = ones.len();
+    let stride = n.div_ceil(64).max(1);
+    let mut shares = vec![0u64; n * stride];
     for there in by_page.values() {
         for &i in there {
+            let row = i * stride;
             for &j in there {
-                shares[i][j] = i != j;
+                if i != j {
+                    shares[row + (j >> 6)] |= 1u64 << (j & 63);
+                }
             }
         }
     }
-    // Largest first, each at the lowest offset (0, or the end of one
-    // placed) where everything placed that it would overlap shares a page
-    // with it.
-    let mut order: Vec<usize> = (0..ones.len()).collect();
+    // Largest first, each at the lowest aligned offset where everything placed
+    // that it would overlap shares a page with it.
+    let mut order: Vec<usize> = (0..n).collect();
     order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
     let heaps_n = if one_heap { 1 } else { 3 };
-    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
-    let mut offsets = vec![0u64; ones.len()];
-    for &i in &order {
-        let one = &ones[i];
-        let there = &mut placed[one.heap];
-        let at = ends[one.heap]
-            .iter()
-            .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
-            .unwrap_or(0);
-        offsets[i] = at;
-        there.push((at, at + one.size, i));
-        let end = at + one.size;
-        let ends = &mut ends[one.heap];
-        if let Err(spot) = ends.binary_search(&end) {
-            ends.insert(spot, end);
-        }
-    }
+    let specs: Vec<(u64, u64, usize)> = ones.iter().map(|o| (o.size, o.alignment, o.heap)).collect();
+    let (placed, offsets) = pack_members(&specs, &order, &shares, stride, heaps_n);
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
     } else {
@@ -444,16 +439,54 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     Ok(Layout { range, placement, heaps, places })
 }
 
+/// Packs members in `order` into `heaps_n` heaps, placing each member `i` at
+/// the lowest offset aligned to `alignment` that does not overlap any already-
+/// placed member `j` in the same heap unless `shares` has bit `(i, j)` set.
+/// Keeping each heap's placed list sorted by `from` finds the exact lowest
+/// valid offset in O(N) per member (O(N²) total instead of O(N³)).
+fn pack_members(
+    specs: &[(u64, u64, usize)],
+    order: &[usize],
+    shares: &[u64],
+    stride: usize,
+    heaps_n: usize,
+) -> (Vec<Vec<(u64, u64, usize)>>, Vec<u64>) {
+    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
+    let mut offsets = vec![0u64; specs.len()];
+    for &i in order {
+        let (size, alignment, heap) = specs[i];
+        let row = &shares[i * stride..(i + 1) * stride];
+        let there = &mut placed[heap];
+        let mut at = 0u64;
+        for &(from, to, j) in there.iter() {
+            if from >= at + size {
+                break;
+            }
+            if to <= at || (row[j >> 6] & (1u64 << (j & 63))) != 0 {
+                continue;
+            }
+            at = to.next_multiple_of(alignment);
+        }
+        offsets[i] = at;
+        let spot = there.partition_point(|&(from, _, _)| from < at);
+        there.insert(spot, (at, at + size, i));
+    }
+    (placed, offsets)
+}
+
 /// The size and alignment of a texture of `desc` made castable to `casts`,
 /// where there are any and the host has the call that says.
-fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, casts: &[u32]) -> Option<(u64, u64)> {
-    use windows::Win32::Graphics::Direct3D12::{D3D12_MIP_REGION, D3D12_RESOURCE_DESC1, ID3D12Device12};
+fn castable_info(
+    device: Option<&windows::Win32::Graphics::Direct3D12::ID3D12Device12>,
+    desc: &D3D12_RESOURCE_DESC,
+    casts: &[u32],
+) -> Option<(u64, u64)> {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_MIP_REGION, D3D12_RESOURCE_DESC1};
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-    use windows::core::Interface;
     if casts.is_empty() {
         return None;
     }
-    let device: ID3D12Device12 = host.device.cast().ok()?;
+    let device = device?;
     let desc1 = D3D12_RESOURCE_DESC1 {
         Dimension: desc.Dimension,
         Alignment: desc.Alignment,
@@ -498,4 +531,68 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pack_members;
+
+    #[test]
+    fn pack_members_matches_cubic_reference() {
+        // Deterministic pseudo-random workload with varied sizes, alignments, and sharing.
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let n = 128usize;
+        let aligns = [64u64 << 10, 128 << 10, 256 << 10, 4 << 20];
+        let specs: Vec<(u64, u64, usize)> = (0..n)
+            .map(|_| {
+                let align = aligns[(next() as usize) % aligns.len()];
+                let size = ((next() % 64) + 1) * (64 << 10);
+                (size, align, 0)
+            })
+            .collect();
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&i| (std::cmp::Reverse(specs[i].0), i));
+
+        let stride = n.div_ceil(64);
+        let mut shares_bits = vec![0u64; n * stride];
+        let mut shares_mat = vec![vec![false; n]; n];
+        for i in 0..n {
+            for j in (i + 1)..n {
+                if next() % 3 == 0 {
+                    shares_mat[i][j] = true;
+                    shares_mat[j][i] = true;
+                    shares_bits[i * stride + (j >> 6)] |= 1u64 << (j & 63);
+                    shares_bits[j * stride + (i >> 6)] |= 1u64 << (i & 63);
+                }
+            }
+        }
+
+        // Reference O(N³) algorithm.
+        let mut ref_placed: Vec<(u64, u64, usize)> = Vec::new();
+        let mut ref_ends: Vec<u64> = vec![0];
+        let mut ref_offsets = vec![0u64; n];
+        for &i in &order {
+            let (size, align, _) = specs[i];
+            let at = ref_ends
+                .iter()
+                .map(|&end| end.next_multiple_of(align))
+                .find(|&at| ref_placed.iter().all(|&(from, to, j)| to <= at || from >= at + size || shares_mat[i][j]))
+                .unwrap_or(0);
+            ref_offsets[i] = at;
+            ref_placed.push((at, at + size, i));
+            let end = at + size;
+            if let Err(spot) = ref_ends.binary_search(&end) {
+                ref_ends.insert(spot, end);
+            }
+        }
+
+        let (_, fast_offsets) = pack_members(&specs, &order, &shares_bits, stride, 1);
+        assert_eq!(fast_offsets, ref_offsets);
+    }
 }

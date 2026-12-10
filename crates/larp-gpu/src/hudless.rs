@@ -126,26 +126,65 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown) {
         return;
     }
-    let composite =
-        triangle && INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
+    let key = std::ptr::from_ref(pipeline) as usize;
+    // Lock-free caches for the handful of pipelines that ever draw into a
+    // presented texture: avoids global mutex contention and per-draw shader
+    // hash string scans on every backbuffer draw while FG is active.
+    static COMPOSITE_SEEN: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+    static COMPOSITE_LEN: AtomicU32 = AtomicU32::new(0);
+    static SEEN: [AtomicUsize; 24] = [const { AtomicUsize::new(0) }; 24];
+    static SEEN_LEN: AtomicU32 = AtomicU32::new(0);
+    static SEEN_LOCK: Mutex<()> = Mutex::new(());
+
+    let composite = if !triangle {
+        false
+    } else {
+        let cn = (COMPOSITE_LEN.load(Ordering::Acquire) as usize).min(COMPOSITE_SEEN.len());
+        if COMPOSITE_SEEN[..cn].iter().any(|s| s.load(Ordering::Relaxed) == key) {
+            true
+        } else {
+            let sn = (SEEN_LEN.load(Ordering::Acquire) as usize).min(SEEN.len());
+            if SEEN[..sn].iter().any(|s| s.load(Ordering::Relaxed) == key) {
+                false
+            } else {
+                let matched = INTERFACE_COMPOSITE
+                    .iter()
+                    .all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
+                if matched {
+                    let _guard = lock(&SEEN_LOCK);
+                    let cn = (COMPOSITE_LEN.load(Ordering::Relaxed) as usize).min(COMPOSITE_SEEN.len());
+                    if cn < COMPOSITE_SEEN.len()
+                        && !COMPOSITE_SEEN[..cn].iter().any(|s| s.load(Ordering::Relaxed) == key)
+                    {
+                        COMPOSITE_SEEN[cn].store(key, Ordering::Relaxed);
+                        COMPOSITE_LEN.store((cn + 1) as u32, Ordering::Release);
+                    }
+                }
+                matched
+            }
+        }
+    };
     if !composite {
         HUD_COUNTS[HUD_OTHERS].fetch_add(1, Ordering::Relaxed);
-        static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-        let key = std::ptr::from_ref(pipeline) as usize;
-        let mut seen = lock(&SEEN);
-        if !seen.contains(&key) && seen.len() < 24 {
-            seen.push(key);
-            let hashes: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
-            tracing::info!(
-                pipeline = %pipeline.name,
-                state = %pipeline.state,
-                triangle,
-                hashes = ?hashes,
-                after_the_copy_in_its_list = list.hudless() != 0,
-                "frame generation: this pipeline draws into the texture the title presents (the scene's \
-                 composite does; an interface drawn here before the interface composite would be in the \
-                 colour without the interface)"
-            );
+        let sn = (SEEN_LEN.load(Ordering::Acquire) as usize).min(SEEN.len());
+        if sn < SEEN.len() && !SEEN[..sn].iter().any(|s| s.load(Ordering::Relaxed) == key) {
+            let _guard = lock(&SEEN_LOCK);
+            let sn = (SEEN_LEN.load(Ordering::Relaxed) as usize).min(SEEN.len());
+            if sn < SEEN.len() && !SEEN[..sn].iter().any(|s| s.load(Ordering::Relaxed) == key) {
+                SEEN[sn].store(key, Ordering::Relaxed);
+                SEEN_LEN.store((sn + 1) as u32, Ordering::Release);
+                let hashes: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
+                tracing::info!(
+                    pipeline = %pipeline.name,
+                    state = %pipeline.state,
+                    triangle,
+                    hashes = ?hashes,
+                    after_the_copy_in_its_list = list.hudless() != 0,
+                    "frame generation: this pipeline draws into the texture the title presents (the scene's \
+                     composite does; an interface drawn here before the interface composite would be in the \
+                     colour without the interface)"
+                );
+            }
         }
         return;
     }

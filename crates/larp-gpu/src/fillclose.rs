@@ -89,14 +89,13 @@ impl AtClose {
         }
         let _zone = larp_tracy::zone!("list: fills of table constant views at the close");
         #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
-        for &(dst, src, len) in &self.fills {
-            // Its source in place where views the runtime mapped show it
-            // (`crate::safecopy::read`), as the step at submission reads it.
-            let read = crate::safecopy::step();
-            // With the check, the bytes are kept for [`Self::check`].
-            #[cfg(feature = "diagnostics")]
-            {
+        {
+            let started = std::time::Instant::now();
+            for &(dst, src, len) in &self.fills {
+                // Its source in place where views the runtime mapped show it
+                // (`crate::safecopy::read`), as the step at submission reads it.
+                let read = crate::safecopy::step();
+                // With the check, the bytes are kept for [`Self::check`].
                 let offset = self.kept.len();
                 self.kept.resize(offset + len, 0);
                 crate::host::copy_mapped(self.kept[offset..].as_mut_ptr(), src as *const u8, len, false);
@@ -104,17 +103,10 @@ impl AtClose {
                 // which it holds until its reset; `kept` is ours.
                 unsafe { std::ptr::copy_nonoverlapping(self.kept[offset..].as_ptr(), dst as *mut u8, len) };
                 self.copied.push((src, len, offset));
+                crate::safecopy::count_step(crate::host::StepFrom::FillTable, read.how(), len);
+                drop(read);
+                add(if closed { at::DONE_BYTES } else { at::LEFT_BYTES }, len as u64);
             }
-            #[cfg(not(feature = "diagnostics"))]
-            crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
-            #[cfg(feature = "diagnostics")]
-            crate::safecopy::count_step(crate::host::StepFrom::FillTable, read.how(), len);
-            drop(read);
-            #[cfg(feature = "diagnostics")]
-            add(if closed { at::DONE_BYTES } else { at::LEFT_BYTES }, len as u64);
-        }
-        #[cfg(feature = "diagnostics")]
-        {
             let n = self.fills.len() as u64;
             if closed {
                 add(at::DONE, n);
@@ -126,7 +118,63 @@ impl AtClose {
             }
         }
         #[cfg(not(feature = "diagnostics"))]
-        let _ = closed;
+        {
+            let _ = closed;
+            // Batch the global lock checks (OWNED, COMMITTED, SPANS, VIEWS) once
+            // across the bounding source span instead of acquiring 5 global locks
+            // per 256 B–4 KB fill across all recording threads.
+            let mut min_src = usize::MAX;
+            let mut max_end = 0usize;
+            for &(_, src, len) in &self.fills {
+                if len > 0 {
+                    min_src = min_src.min(src);
+                    max_end = max_end.max(src.saturating_add(len));
+                }
+            }
+            let mut failed: Vec<usize> = Vec::new();
+            let batched = if max_end > min_src {
+                let span = max_end - min_src;
+                if !crate::regions::touches_taken(min_src, span) {
+                    if crate::regions::in_committed_heap(min_src, span) {
+                        for (i, &(dst, src, len)) in self.fills.iter().enumerate() {
+                            if len > 0 && !crate::safecopy::copy_known(src as *const u8, dst as *mut u8, len) {
+                                failed.push(i);
+                            }
+                        }
+                        true
+                    } else if let Some(_held) = crate::watch::title_memory_reading_now(min_src, span) {
+                        if crate::titleviews::shown(min_src, span) {
+                            for (i, &(dst, src, len)) in self.fills.iter().enumerate() {
+                                if len > 0 && !crate::safecopy::copy_known(src as *const u8, dst as *mut u8, len) {
+                                    failed.push(i);
+                                }
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            // `_held` (title_memory_reading_now) is dropped above before any
+            // `copy_mapped` fallback, preserving watch.rs's non-reentrant rule.
+            if !batched {
+                for &(dst, src, len) in &self.fills {
+                    crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                }
+            } else if !failed.is_empty() {
+                for i in failed {
+                    let (dst, src, len) = self.fills[i];
+                    crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                }
+            }
+        }
         self.fills.clear();
     }
 
