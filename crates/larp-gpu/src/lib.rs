@@ -16,6 +16,8 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod background;
+mod drivercache;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -214,5 +216,10 @@ pub use watch::{
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
+
+/// Environment switch that defaults to ON unless explicitly set to `"0"`.
+pub(crate) fn switch_on(name: &str) -> bool {
+    std::env::var(name).map_or(true, |v| v.trim() != "0")
+}
 
 pub mod hud_layout;
