@@ -419,6 +419,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 /// pages written since tracking began and the asking that last found each
 /// written, with the number of the asking that stands (as [`writes`] gives
 /// it). `None` if the kernel would have to be asked.
+#[cfg(test)]
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal_read();
@@ -426,41 +427,51 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
+/// Like [`asked`], but tests `pred(page, write)` directly against the journal's
+/// `BTreeMap` range without allocating a temporary `Vec`.
+pub(crate) fn asked_any(start: usize, end: usize, mut pred: impl FnMut(usize, u64) -> bool) -> Option<bool> {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let j = journal_read();
+    ahead_covers(&j.ahead, first, last).then(|| j.written.range(first..last).any(|(&p, &w)| pred(p, w)))
+}
+
 /// The pages of `[start, end)` (whole pages) as last written, for pages
 /// written since tracking began: `(page number, asking)` in page order, and
 /// this asking's number, which is higher than any in the list but those the
 /// kernel just reported. `None` if the memory is neither write-watched nor
 /// view memory, which is guarded.
+#[cfg(test)]
 pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    let mut out = Vec::new();
+    let now = writes_into(start, end, &mut out)?;
+    Some((now, out))
+}
+
+/// Allocation-free variant of [`writes`]: fills `out` with `(page, asking)`
+/// pairs in page order (reusing `out`'s existing capacity) and returns this
+/// asking's number, or `None` if the range is neither write-watched nor
+/// guarded view memory.
+pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
     let _zone = larp_tracy::zone_fine!("write watch: writes in a range");
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    out.clear();
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Fast read-only path: when asked ahead for the submission, parallel
     // refresh threads share the journal without serializing on a mutex.
     {
         let j = journal_read();
         if ahead_covers(&j.ahead, first, last) {
-            return Some((
-                j.ahead_asked,
-                j.written
-                    .range(first..last)
-                    .map(|(&p, &w)| (p, w))
-                    .collect(),
-            ));
+            out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+            return Some(j.ahead_asked);
         }
     }
     let mut j = journal_write();
     let j = &mut *j;
     // Re-check after acquiring the write lock.
     if ahead_covers(&j.ahead, first, last) {
-        return Some((
-            j.ahead_asked,
-            j.written
-                .range(first..last)
-                .map(|(&p, &w)| (p, w))
-                .collect(),
-        ));
+        out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+        return Some(j.ahead_asked);
     }
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
@@ -523,13 +534,8 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     for page in guarded {
         written.insert(page, now);
     }
-    Some((
-        now,
-        written
-            .range(first..last)
-            .map(|(&p, &w)| (p, w))
-            .collect(),
-    ))
+    out.extend(written.range(first..last).map(|(&p, &w)| (p, w)));
+    Some(now)
 }
 
 /// Guarded blocks of view memory.
@@ -2492,6 +2498,100 @@ mod tests {
             "watch ahead lookup (256 runs x {} queries): old={old_ahead_ms:.2} ms -> new={new_ahead_ms:.2} ms ({:.2}x)",
             ROUNDS * queries.len(),
             old_ahead_ms / new_ahead_ms
+        );
+    }
+
+    #[test]
+    fn asked_any_and_writes_into_match_journal_and_reuse_capacity() {
+        let base_page = 0x10_0000usize;
+        {
+            let mut j = journal_write();
+            j.ahead = vec![(base_page, base_page + 8)];
+            j.ahead_asked = 77;
+            j.written.insert(base_page + 2, 50);
+            j.written.insert(base_page + 5, 77);
+        }
+        let start = base_page * PAGE;
+        let end = (base_page + 8) * PAGE;
+
+        assert_eq!(asked_any(start, end, |_, w| w > 76), Some(true));
+        assert_eq!(asked_any(start, end, |_, w| w > 77), Some(false));
+        assert_eq!(asked_any((base_page + 20) * PAGE, (base_page + 21) * PAGE, |_, _| true), None);
+
+        let mut buf = Vec::with_capacity(16);
+        let cap = buf.capacity();
+        let now = writes_into(start, end, &mut buf);
+        assert_eq!(now, Some(77));
+        assert_eq!(buf, vec![(base_page + 2, 50), (base_page + 5, 77)]);
+        assert_eq!(buf.capacity(), cap, "writes_into should reuse existing buffer capacity");
+
+        // Second call over an empty subrange clears `buf` without reallocating.
+        let now2 = writes_into(start, (base_page + 2) * PAGE, &mut buf);
+        assert_eq!(now2, Some(77));
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), cap);
+
+        // Clean up journal state for other tests.
+        let mut j = journal_write();
+        j.ahead.clear();
+        j.written.remove(&(base_page + 2));
+        j.written.remove(&(base_page + 5));
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn benchmark_writes_into_and_asked_any_vs_allocating() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let base_page = 0x20_0000usize;
+        {
+            let mut j = journal_write();
+            j.ahead = vec![(base_page, base_page + 64)];
+            j.ahead_asked = 99;
+            for off in (0..64).step_by(4) {
+                j.written.insert(base_page + off, 50 + off as u64);
+            }
+        }
+        let start = base_page * PAGE;
+        let end = (base_page + 64) * PAGE;
+        const ITERS: usize = 200_000;
+
+        let t0 = Instant::now();
+        let mut old_sum = 0usize;
+        for _ in 0..ITERS {
+            let (_, v) = writes(start, end).unwrap();
+            old_sum += v.len();
+            let (_, a) = asked(start, end).unwrap();
+            old_sum += usize::from(a.into_iter().any(|(_, w)| w > 100));
+        }
+        black_box(old_sum);
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let mut new_sum = 0usize;
+        let mut buf = Vec::new();
+        for _ in 0..ITERS {
+            let _ = writes_into(start, end, &mut buf).unwrap();
+            new_sum += buf.len();
+            let hit = asked_any(start, end, |_, w| w > 100).unwrap();
+            new_sum += usize::from(hit);
+        }
+        black_box(new_sum);
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(old_sum, new_sum);
+
+        {
+            let mut j = journal_write();
+            j.ahead.clear();
+            for off in (0..64).step_by(4) {
+                j.written.remove(&(base_page + off));
+            }
+        }
+
+        println!(
+            "watch writes_into + asked_any ({ITERS} pairs): old={old_ms:.2} ms -> new={new_ms:.2} ms ({:.2}x faster)",
+            old_ms / new_ms,
         );
     }
 }

@@ -877,6 +877,8 @@ struct WideBatch {
 thread_local! {
     /// This thread's calls of [`wide`] are counted apart ([`wide_behind`]).
     static WIDE_BEHIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Scratch buffer reused across `watch::writes_into` calls on this thread.
+    static WATCH_WRITES: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The calling thread's calls of [`wide`] are counted apart from the
@@ -2695,12 +2697,14 @@ impl Shadow {
         }
         let base = start / PAGE;
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        busy.into_iter().find_map(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => written
-                .into_iter()
-                .any(|(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
-                .then_some(2),
-            None => Some(1),
+        busy.into_iter().find_map(|(a, e)| {
+            match crate::watch::asked_any(a, e, |page, write| {
+                page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at)
+            }) {
+                Some(true) => Some(2),
+                Some(false) => None,
+                None => Some(1),
+            }
         })
     }
 
@@ -2754,17 +2758,23 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of one run's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, written)) = crate::watch::writes(a, e) else {
-                MERGE_SETTLES[1].fetch_add(1, Ordering::Relaxed);
-                return true;
-            };
-            let stale: Vec<usize> = {
-                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                written
-                    .into_iter()
-                    .filter(|&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
-                    .map(|(page, _)| page)
-                    .collect()
+            let (now, stale): (u64, Vec<usize>) = {
+                let mut written = WATCH_WRITES.with(|w| std::mem::take(&mut *w.borrow_mut()));
+                let Some(now) = crate::watch::writes_into(a, e, &mut written) else {
+                    WATCH_WRITES.with(|w| *w.borrow_mut() = written);
+                    MERGE_SETTLES[1].fetch_add(1, Ordering::Relaxed);
+                    return true;
+                };
+                let stale = {
+                    let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                    written
+                        .iter()
+                        .filter(|&&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
+                        .map(|&(page, _)| page)
+                        .collect()
+                };
+                WATCH_WRITES.with(|w| *w.borrow_mut() = written);
+                (now, stale)
             };
             for page in stale {
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
@@ -2969,7 +2979,9 @@ impl Shadow {
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
-                if let Some((now, written)) = crate::watch::writes(first, last) {
+                let mut written = WATCH_WRITES.with(|w| std::mem::take(&mut *w.borrow_mut()));
+                let asked = crate::watch::writes_into(first, last, &mut written);
+                if let Some(now) = asked {
                     self.watched.store(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
                     {
@@ -2979,6 +2991,7 @@ impl Shadow {
                         crate::askwhy::asked(first, last, us);
                     }
                     let copied = self.copy_stale_pieces(&group, span, now, &written);
+                    WATCH_WRITES.with(|w| *w.borrow_mut() = written);
                     #[cfg(feature = "diagnostics")]
                     {
                         use crate::copystat::{C, add};
@@ -2989,6 +3002,7 @@ impl Shadow {
                     bytes += copied;
                     continue;
                 }
+                WATCH_WRITES.with(|w| *w.borrow_mut() = written);
                 self.watched.store(NOT_WATCHED, Ordering::Relaxed);
             }
             // Not watched (or nothing asked): copied whole.
@@ -3057,7 +3071,9 @@ impl Shadow {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
-            if let Some((now, written)) = crate::watch::writes(from, to) {
+            let mut written = WATCH_WRITES.with(|w| std::mem::take(&mut *w.borrow_mut()));
+            let asked = crate::watch::writes_into(from, to, &mut written);
+            if let Some(now) = asked {
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -3067,6 +3083,7 @@ impl Shadow {
                     crate::askwhy::asked(from, to, us);
                 }
                 let copied = self.copy_stale(from, to, now, &written);
+                WATCH_WRITES.with(|w| *w.borrow_mut() = written);
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
@@ -3075,6 +3092,7 @@ impl Shadow {
                 }
                 return copied;
             }
+            WATCH_WRITES.with(|w| *w.borrow_mut() = written);
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
         }
         #[cfg(feature = "diagnostics")]
