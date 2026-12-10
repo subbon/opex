@@ -1333,42 +1333,25 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
 
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
-        static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
-            std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
+        static INFLATE: std::cell::RefCell<libdeflater::Decompressor> =
+            std::cell::RefCell::new(libdeflater::Decompressor::new());
     }
     INFLATE.with_borrow_mut(|state| {
-        state.reset(true);
-        // `Inflate::decompress` cannot distinguish a valid empty stream from
-        // an insufficient buffer when `avail_out == 0`, so use a 1-byte scratch
-        // destination and verify `written <= out_len` afterward.
+        // `zlib_decompress` fills `out` and returns the bytes written; a
+        // stream that ends short of `out` passes. An output of no bytes
+        // gets a scratch destination, as the stream's own end is what says
+        // it was empty.
         let out_len = out.len();
         let mut scratch = [0u8; 1];
         let dest = if out_len == 0 { &mut scratch[..] } else { out };
-        let (mut in_pos, mut out_pos) = (0usize, 0usize);
-        let status = loop {
-            match state.decompress(
-                &source[in_pos..],
-                &mut dest[out_pos..],
-                zlib_rs::InflateFlush::NoFlush,
-            ) {
-                Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
-                Ok(zlib_rs::Status::Ok) => {
-                    let next_in = state.total_in() as usize;
-                    let next_out = state.total_out() as usize;
-                    if next_in == in_pos && next_out == out_pos {
-                        break Ok(zlib_rs::Status::BufError);
-                    }
-                    in_pos = next_in;
-                    out_pos = next_out;
-                }
-                other => break other,
+        match state.zlib_decompress(source, dest) {
+            Ok(written) if written <= out_len => Ok(written),
+            Ok(written) => {
+                tracing::debug!(written, out_len, "dstorage: zlib stream longer than its destination");
+                Err(INVALID_DATA)
             }
-        };
-        let written = state.total_out() as usize;
-        match status {
-            Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
-            other => {
-                tracing::debug!(?other, "dstorage: zlib stream");
+            Err(error) => {
+                tracing::debug!(?error, "dstorage: zlib stream");
                 Err(INVALID_DATA)
             }
         }

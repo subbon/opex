@@ -3,3 +3,7 @@
 # layer asks for none, and on Windows their set-up loads every module's
 # symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
 TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+# libdeflate-sys 1.27.0 compiles C11 atomics (`lib/arm/cpu_features.c`) on
+# every target; MSVC only exposes them with /std:c11.
+CFLAGS_x86_64_pc_windows_msvc = { value = "/std:c11" }
+CFLAGS_x86_64-pc-windows-msvc = { value = "/std:c11" }

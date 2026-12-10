@@ -16,6 +16,7 @@ larp-formats.workspace = true
 larp-game.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
+libdeflater.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 larp-tracy.workspace = true
